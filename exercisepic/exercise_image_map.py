@@ -48,5 +48,5 @@ EXERCISE_IMAGE_MAP = {
     "Curl Ups": "exercisepic/Curl Ups.jpg",
     "adasd": "exercisepic/default.png",
     "dsada": "exercisepic/default.png",
-    "hi": "C:\Users\Ellise James Tamayo\PycharmProjects\SystemInteg-FitnessGo\exercisepic\Butt Kicks.jpg",
+    "hi": "exercisepic/Butt Kicks.jpg",
 }

@@ -1,6 +1,5 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form
 
-from my_connector import auth_tbl
 from api_server.schemas.post_schema import (
     PostCreate,
     PostUpdate,
@@ -11,48 +10,76 @@ from api_server.db_utils import fetch_one, fetch_all, execute_query
 router = APIRouter()
 
 
+POST_SELECT = """
+    SELECT p.PostId,
+           p.UserId,
+           p.PostText,
+           p.Audience,
+           p.PostImage,
+           p.Created_at,
+           u.Fullname,
+           u.Username,
+           u.Photo
+    FROM posts_tb p
+    LEFT JOIN data_db u ON u.UserId = p.UserId
+"""
+
+
 @router.get("/")
 def get_all_posts():
+    posts = fetch_all(
+        POST_SELECT + """
+        WHERE COALESCE(p.Audience, 'Public') = 'Public'
+        ORDER BY p.Created_at DESC
+        LIMIT 30
+        """
+    )
+
     return {
         "success": True,
-        "posts": auth_tbl.get_all_posts()
+        "posts": posts
     }
-
-
-@router.get("/{post_id}")
-def get_post(post_id: int):
-    post = auth_tbl.get_post_by_id(post_id)
-
-    if not post:
-        raise HTTPException(
-            status_code=404,
-            detail="Post not found"
-        )
-
-    return post
 
 
 @router.get("/user/{user_id}/all")
 def get_user_posts(user_id: int):
+    posts = fetch_all(
+        POST_SELECT + """
+        WHERE p.UserId = %s
+        ORDER BY p.Created_at DESC
+        """,
+        (user_id,)
+    )
+
     return {
         "success": True,
-        "posts": auth_tbl.get_user_posts(user_id)
+        "posts": posts
     }
 
 
-@router.post("/")
-def create_post(payload: PostCreate):
+@router.post("/with-image")
+async def create_post_with_image(
+    UserId: int = Form(...),
+    PostText: str = Form(""),
+    Audience: str = Form("Public"),
+    image: UploadFile | None = File(None)
+):
+    image_bytes = None
+
+    if image is not None:
+        image_bytes = await image.read()
+
     result = execute_query(
         """
         INSERT INTO posts_tb
-        (UserId, PostText, Audience, Desired, Created_at, Updated_at)
-        VALUES (%s, %s, %s, %s, NOW(), NOW())
+        (UserId, PostText, PostImage, Audience, Created_at)
+        VALUES (%s, %s, %s, %s, NOW())
         """,
         (
-            payload.UserId,
-            payload.PostText,
-            payload.Audience,
-            payload.Desired
+            UserId,
+            PostText,
+            image_bytes,
+            Audience
         )
     )
 
@@ -68,34 +95,150 @@ def create_post(payload: PostCreate):
     }
 
 
+@router.post("/")
+def create_post(payload: PostCreate):
+    result = execute_query(
+        """
+        INSERT INTO posts_tb
+        (UserId, PostText, Audience, Created_at)
+        VALUES (%s, %s, %s, NOW())
+        """,
+        (
+            payload.UserId,
+            payload.PostText,
+            payload.Audience
+        )
+    )
+
+    if not result["success"]:
+        raise HTTPException(
+            status_code=400,
+            detail=result["error"]
+        )
+
+    return {
+        "success": True,
+        "PostId": result["lastrowid"]
+    }
+
+
+@router.get("/{post_id}")
+def get_post(post_id: int):
+    post = fetch_one(
+        POST_SELECT + """
+        WHERE p.PostId = %s
+        LIMIT 1
+        """,
+        (post_id,)
+    )
+
+    if not post:
+        raise HTTPException(
+            status_code=404,
+            detail="Post not found"
+        )
+
+    return post
+
+
 @router.put("/{post_id}")
 def update_post(post_id: int, payload: PostUpdate):
-    updated = auth_tbl.update_post_content(
-        post_id,
-        payload.PostText
+    result = execute_query(
+        """
+        UPDATE posts_tb
+        SET PostText = %s
+        WHERE PostId = %s
+        LIMIT 1
+        """,
+        (
+            payload.PostText,
+            post_id
+        )
     )
 
     return {
-        "success": updated
+        "success": result["success"],
+        "rowcount": result["rowcount"]
     }
 
 
 @router.put("/{post_id}/audience")
 def update_post_audience(post_id: int, payload: PostAudienceUpdate):
-    updated = auth_tbl.update_post_audience(
-        post_id,
-        payload.Audience
+    result = execute_query(
+        """
+        UPDATE posts_tb
+        SET Audience = %s
+        WHERE PostId = %s
+        LIMIT 1
+        """,
+        (
+            payload.Audience,
+            post_id
+        )
     )
 
     return {
-        "success": updated
+        "success": result["success"],
+        "rowcount": result["rowcount"]
+    }
+
+
+@router.put("/{post_id}/image")
+async def update_post_image(
+    post_id: int,
+    image: UploadFile = File(...)
+):
+    image_bytes = await image.read()
+
+    result = execute_query(
+        """
+        UPDATE posts_tb
+        SET PostImage = %s
+        WHERE PostId = %s
+        LIMIT 1
+        """,
+        (
+            image_bytes,
+            post_id
+        )
+    )
+
+    return {
+        "success": result["success"],
+        "rowcount": result["rowcount"]
+    }
+
+
+@router.delete("/{post_id}/image")
+def delete_post_image(post_id: int):
+    result = execute_query(
+        """
+        UPDATE posts_tb
+        SET PostImage = NULL
+        WHERE PostId = %s
+        LIMIT 1
+        """,
+        (post_id,)
+    )
+
+    return {
+        "success": result["success"],
+        "rowcount": result["rowcount"]
     }
 
 
 @router.delete("/{post_id}")
 def delete_post(post_id: int):
-    deleted = auth_tbl.delete_post(post_id)
+    result = execute_query(
+        """
+        DELETE FROM posts_tb
+        WHERE PostId = %s
+        LIMIT 1
+        """,
+        (post_id,)
+    )
 
     return {
-        "success": deleted
+        "success": result["success"],
+        "rowcount": result["rowcount"]
     }

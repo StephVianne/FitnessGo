@@ -11,3 +11,8 @@ class MessageCreate(BaseModel):
     chat_id: int
     role: str
     content: str
+
+
+class ChatReplyRequest(BaseModel):
+    content: str
+    chat_id: Optional[int] = None

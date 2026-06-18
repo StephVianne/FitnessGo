@@ -1919,6 +1919,245 @@ class AuthTbl:
             self.db.rollback()
             return False
 
+    def get_user_bmi_from_profile(self, user_id):
+        """
+        ✅ NEW: Retrieve user's saved BMI data from their profile
+        Returns: height, weight, BMI, BMIStatus from database
+        """
+        if self.db is None:
+            print("❌ Database not connected")
+            return None
+
+        try:
+            sql = """
+                SELECT Height, Weight, BMI, BMIStatus
+                FROM data_db
+                WHERE UserId = %s
+                LIMIT 1
+            """
+            self.cursor.execute(sql, (user_id,))
+            result = self.cursor.fetchone()
+
+            if result:
+                return {
+                    "height": result["Height"],
+                    "weight": result["Weight"],
+                    "bmi": result["BMI"],
+                    "bmi_status": result["BMIStatus"]
+                }
+            return None
+        except Exception as e:
+            print(f"❌ Error retrieving user BMI from profile: {e}")
+            return None
+
+    def get_user_fitness_profile(self, user_id: int):
+        """
+        Fetch complete user profile for AI Fitness Buddy.
+        Uses your real user table: data_db.
+        """
+        try:
+            query = """
+                SELECT
+                    UserId,
+                    Fullname AS fullname,
+                    Age AS age,
+                    Gender AS gender,
+                    Height AS height,
+                    Weight AS weight,
+                    ActivityLevel AS activity_level,
+                    Goal AS goal,
+                    HasHealthConditions AS has_health_condition,
+                    WhatHealthConditions AS health_condition,
+                    DailyNetGoal AS daily_goal,
+                    BMI AS bmi,
+                    BMIStatus AS bmi_status
+                FROM data_db
+                WHERE UserId = %s
+                LIMIT 1
+            """
+
+            cursor = self.db.cursor(dictionary=True)
+            cursor.execute(query, (user_id,))
+            result = cursor.fetchone()
+            cursor.close()
+            return result
+
+        except Exception as e:
+            print(f"Error fetching user fitness profile: {e}")
+            return None
+
+    def get_user_exercises_by_profile(
+            self,
+            user_id: int,
+            goal: str,
+            fitness_level: str = "beginner",
+            mode: str = "normal",
+            limit: int = 10
+    ):
+        """
+        Fetch exercises from user_exercises.
+
+        Tries:
+        1. Goal + mode + level
+        2. Goal + mode
+        3. Goal + normal + level
+        4. Goal + normal
+        5. Goal only
+
+        This prevents the chatbot from showing 'No matching exercises'
+        when condition or level rows are missing.
+        """
+        try:
+            goal = str(goal or "").strip().lower().replace(" ", "_")
+            fitness_level = str(fitness_level or "beginner").strip().lower()
+            mode = str(mode or "normal").strip().lower()
+
+            cursor = self.db.cursor(dictionary=True)
+
+            select_columns = """
+                SELECT
+                    UserExerciseId,
+                    UserId,
+                    Goal,
+                    Category,
+                    Name,
+                    Meaning,
+                    Steps,
+                    Benefits,
+                    Difficulty,
+                    ProgramName,
+                    Sets,
+                    Reps,
+                    RestSeconds,
+                    Mode,
+                    Image
+                FROM user_exercises
+                WHERE IsDeleted = 0
+                  AND (UserId = %s OR UserId = 0)
+            """
+
+            order_limit = """
+                ORDER BY
+                    CASE WHEN UserId = %s THEN 0 ELSE 1 END,
+                    UserExerciseId ASC
+                LIMIT %s
+            """
+
+            # 1. Goal + mode + level
+            query = select_columns + """
+                  AND LOWER(Goal) = %s
+                  AND LOWER(Mode) = %s
+                  AND (
+                        LOWER(COALESCE(Category, '')) = %s
+                        OR LOWER(COALESCE(Difficulty, '')) = %s
+                      )
+            """ + order_limit
+
+            cursor.execute(
+                query,
+                (user_id, goal, mode, fitness_level, fitness_level, user_id, limit)
+            )
+            result = cursor.fetchall()
+
+            # 2. Goal + mode only
+            if not result:
+                query = select_columns + """
+                      AND LOWER(Goal) = %s
+                      AND LOWER(Mode) = %s
+                """ + order_limit
+
+                cursor.execute(query, (user_id, goal, mode, user_id, limit))
+                result = cursor.fetchall()
+
+            # 3. Goal + normal + level
+            if not result and mode == "condition":
+                query = select_columns + """
+                      AND LOWER(Goal) = %s
+                      AND LOWER(Mode) = 'normal'
+                      AND (
+                            LOWER(COALESCE(Category, '')) = %s
+                            OR LOWER(COALESCE(Difficulty, '')) = %s
+                          )
+                """ + order_limit
+
+                cursor.execute(query, (user_id, goal, fitness_level, fitness_level, user_id, limit))
+                result = cursor.fetchall()
+
+            # 4. Goal + normal only
+            if not result and mode == "condition":
+                query = select_columns + """
+                      AND LOWER(Goal) = %s
+                      AND LOWER(Mode) = 'normal'
+                """ + order_limit
+
+                cursor.execute(query, (user_id, goal, user_id, limit))
+                result = cursor.fetchall()
+
+            # 5. Goal only
+            if not result:
+                query = select_columns + """
+                      AND LOWER(Goal) = %s
+                """ + order_limit
+
+                cursor.execute(query, (user_id, goal, user_id, limit))
+                result = cursor.fetchall()
+
+            cursor.close()
+            return result
+
+        except Exception as e:
+            print(f"Error fetching profile-based exercises: {e}")
+            return []
+
+    def get_user_exercises_by_goal(self, user_id: int, goal: str, limit: int = 6):
+        """
+        Simple fallback used by chatbot_service.py.
+        Fetches exercises by goal only.
+        """
+        if self.db is None:
+            print("❌ Database not connected")
+            return []
+
+        cursor = None
+        try:
+            goal = normalize_goal(goal)
+            cursor = self.db.cursor(dictionary=True)
+            sql = """
+                SELECT
+                    UserExerciseId,
+                    UserId,
+                    Goal,
+                    Category,
+                    Name,
+                    Meaning,
+                    Steps,
+                    Benefits,
+                    Difficulty,
+                    ProgramName,
+                    Sets,
+                    Reps,
+                    RestSeconds,
+                    Mode
+                FROM user_exercises
+                WHERE IsDeleted = 0
+                  AND Goal = %s
+                  AND (UserId = %s OR UserId = 0)
+                ORDER BY
+                    CASE WHEN UserId = %s THEN 0 ELSE 1 END,
+                    UserExerciseId ASC
+                LIMIT %s
+            """
+            cursor.execute(sql, (goal, user_id, user_id, limit))
+            return cursor.fetchall()
+
+        except Exception as e:
+            print(f"❌ get_user_exercises_by_goal ERROR: {e}")
+            return []
+
+        finally:
+            if cursor:
+                cursor.close()
+
 
 # Create global instance
 auth_tbl = AuthTbl()

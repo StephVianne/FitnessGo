@@ -8,9 +8,8 @@ This file lets your Kivy app call your FastAPI backend instead of calling MySQL 
 
 import requests
 
-BASE_URL = "http://127.0.0.1:8000"
+BASE_URL = "http://18.138.51.204:8000"
 DEFAULT_TIMEOUT = 10
-
 
 def _request(method, endpoint, json=None, params=None, files=None, data=None, timeout=DEFAULT_TIMEOUT):
     """Reusable request helper for all API calls."""
@@ -410,3 +409,176 @@ def get_messages(chat_id):
 
 def delete_message(message_id):
     return _request("DELETE", f"/chat/messages/{message_id}")
+
+# =========================================================
+# EXTRA AUTH HELPERS
+# =========================================================
+
+def update_last_login(user_id):
+    return _request("PUT", f"/auth/last-login/{user_id}")
+
+
+def get_account_status(user_id):
+    return _request("GET", f"/auth/status/{user_id}")
+
+
+def get_user_id_by_email(email):
+    return _request("GET", "/auth/user-id-by-email", params={"email": email})
+
+
+def username_exists(username):
+    return _request("GET", "/auth/username-exists", params={"username": username})
+
+
+def email_exists(email):
+    return _request("GET", "/auth/email-exists", params={"email": email})
+
+
+def verify_password(user_id, password):
+    return _request(
+        "POST",
+        "/auth/verify-password",
+        json={
+            "UserId": user_id,
+            "Password": password
+        }
+    )
+
+
+def update_password(user_id, password):
+    return _request(
+        "PUT",
+        f"/auth/password/{user_id}",
+        json={
+            "Password": password
+        }
+    )
+
+
+def get_login_notice(user_id):
+    return _request("GET", f"/auth/login-notice/{user_id}")
+
+
+def clear_login_notice(user_id):
+    return _request("PUT", f"/auth/login-notice/{user_id}/clear")
+
+
+# =========================================================
+# EXTRA PROFILE HELPERS
+# =========================================================
+
+def update_profile_photo(user_id, photo_base64):
+    return _request(
+        "PUT",
+        f"/profile/{user_id}/photo",
+        json={
+            "Photo": photo_base64
+        }
+    )
+
+
+def update_goals(user_id, goal, desired_weight=None, daily_goal=None):
+    return _request(
+        "PUT",
+        f"/profile/{user_id}/goals",
+        json={
+            "Goal": goal,
+            "DesiredWeight": desired_weight,
+            "DailyNetGoal": daily_goal
+        }
+    )
+
+
+def calculate_daily_goal(
+    weight,
+    height,
+    age,
+    gender,
+    activity_level,
+    goal,
+    desired_weight=None,
+    condition=None
+):
+    return _request(
+        "POST",
+        "/profile/calculate-daily-goal",
+        json={
+            "Weight": weight,
+            "Height": height,
+            "Age": age,
+            "Gender": gender,
+            "ActivityLevel": activity_level,
+            "Goal": goal,
+            "DesiredWeight": desired_weight,
+            "WhatHealthConditions": condition
+        }
+    )
+
+
+# =========================================================
+# EXTRA POST IMAGE HELPERS
+# =========================================================
+
+def create_post_with_image(
+    user_id,
+    post_text,
+    audience="Public",
+    image_bytes=None,
+    desired=None
+):
+    files = None
+
+    if image_bytes:
+        files = {
+            "image": ("post.png", image_bytes, "image/png")
+        }
+
+    return _request(
+        "POST",
+        "/posts/with-image",
+        data={
+            "UserId": str(user_id),
+            "PostText": post_text,
+            "Audience": audience,
+            "Desired": desired or ""
+        },
+        files=files
+    )
+
+
+def update_post_image(post_id, image_bytes):
+    return _request(
+        "PUT",
+        f"/posts/{post_id}/image",
+        files={
+            "image": ("post.png", image_bytes, "image/png")
+        }
+    )
+
+
+def delete_post_image(post_id):
+    return _request("DELETE", f"/posts/{post_id}/image")
+
+
+# =========================================================
+# EXTRA FOOD HELPER
+# =========================================================
+
+def get_food_calories(food_name, grams=100):
+    return _request(
+        "GET",
+        "/foods/calories",
+        params={
+            "food_name": food_name,
+            "grams": grams
+        }
+    )
+
+
+# =========================================================
+# EXTRA CHAT HELPER
+# =========================================================
+
+def delete_all_messages(chat_id):
+    return _request("DELETE", f"/chat/messages/chat/{chat_id}")
+

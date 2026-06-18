@@ -21,3 +21,12 @@ class RegisterRequest(BaseModel):
     DesiredWeight: Optional[float] = None
     HasHealthConditions: str = "No"
     WhatHealthConditions: Optional[str] = None
+
+
+class VerifyPasswordRequest(BaseModel):
+    UserId: int
+    Password: str
+
+
+class PasswordChangeRequest(BaseModel):
+    Password: str

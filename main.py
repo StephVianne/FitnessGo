@@ -47,16 +47,981 @@ from kivy.core.image import Image as CoreImage
 import io
 from exercise_image_map import EXERCISE_IMAGE_MAP
 from moderation_utils import has_profanity
-from my_connector import auth_tbl
 import requests
 import api_client
 import json
-import os
+
 import re
 
 import os
 
-EXERCISE_PIC_DIR = "exercisepic"
+# =========================================================
+# FASTAPI BRIDGE FOR KIVY (NO DIRECT MYSQL IN MAIN.PY)
+# ---------------------------------------------------------
+# This keeps your existing `auth_tbl.method(...)` calls working,
+# but every database action goes through FastAPI/api_client instead
+# of importing my_connector.py directly inside the Kivy app.
+# Later, you can rename auth_tbl -> api_client screen by screen.
+# =========================================================
+import base64
+from datetime import datetime as _FGDatetime, date as _FGDate
+
+
+SUPPORTED_HEALTH_CONDITIONS = {
+    "none": {},
+    "heart disease": {},
+    "heart_disease": {},
+    "asthma": {},
+    "diabetes": {},
+    "hypertension": {},
+    "pcos": {},
+    "pregnancy": {},
+    "arthritis": {},
+    "obesity": {},
+}
+
+
+def _fg_decode_blob(value):
+    """
+    Decode real base64/blob image values only.
+    If the value is a normal filename/path like logo.png, beginner.jpg,
+    article.png, etc., keep it as string.
+    """
+    if value is None or isinstance(value, bytes):
+        return value
+
+    if isinstance(value, bytearray):
+        return bytes(value)
+
+    if not isinstance(value, str):
+        return value
+
+    raw = value.strip()
+
+    if not raw:
+        return None
+
+    # If it is already a normal image filename/path, do NOT decode it.
+    if raw.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+        return raw
+
+    if os.path.exists(raw):
+        return raw
+
+    # Handle data URI base64 images.
+    if raw.startswith("data:image") and "," in raw:
+        raw = raw.split(",", 1)[1]
+
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+
+        # Return bytes only if it looks like an image file.
+        if (
+            decoded.startswith(b"\xff\xd8\xff") or  # jpg
+            decoded.startswith(b"\x89PNG") or       # png
+            decoded.startswith(b"RIFF")             # webp
+        ):
+            return decoded
+
+        return value
+
+    except Exception:
+        return value
+
+
+def _fg_b64(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    return base64.b64encode(value).decode("utf-8")
+
+def format_last_login(value):
+    """
+    Safely formats LastLogin whether it comes from MySQL as datetime
+    or from FastAPI as string.
+    """
+    if not value:
+        return "Never"
+
+    # If already datetime/date object
+    if hasattr(value, "strftime"):
+        return value.strftime("%B %d, %Y | %I:%M %p")
+
+    # If FastAPI returned string
+    if isinstance(value, str):
+        value = value.strip()
+
+        if not value:
+            return "Never"
+
+        # Try ISO format: 2026-06-15T10:30:00
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return parsed.strftime("%B %d, %Y | %I:%M %p")
+        except Exception:
+            pass
+
+        # Try MySQL format: 2026-06-15 10:30:00
+        try:
+            parsed = datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+            return parsed.strftime("%B %d, %Y | %I:%M %p")
+        except Exception:
+            pass
+
+        # If cannot parse, show original instead of crashing
+        return value
+
+    return "Never"
+
+def _fg_parse_datetime(value):
+    if isinstance(value, (_FGDatetime, _FGDate)):
+        return value
+    if isinstance(value, str):
+        for fmt in (None, "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+            try:
+                return _FGDatetime.fromisoformat(value.replace("Z", "+00:00")) if fmt is None else _FGDatetime.strptime(value, fmt)
+            except Exception:
+                pass
+    return value
+
+
+def _fg_clean_row(row):
+    if not isinstance(row, dict):
+        return row
+
+    row = dict(row)
+
+    for key in ("Photo", "photo", "PostImage", "post_image", "Image", "image_bytes"):
+        if key in row:
+            row[key] = _fg_decode_blob(row.get(key))
+
+    for key in ("Created_at", "Updated_at", "created_at", "updated_at", "date"):
+        if key in row:
+            parsed = _fg_parse_datetime(row.get(key))
+            if parsed is not None:
+                row[key] = parsed
+
+    return row
+
+def _fg_rows_from_response(res, *possible_keys):
+    if not isinstance(res, dict) or res.get("success") is False:
+        return []
+    for key in possible_keys:
+        value = res.get(key)
+        if isinstance(value, list):
+            return [_fg_clean_row(v) for v in value]
+    if isinstance(res, list):
+        return [_fg_clean_row(v) for v in res]
+    return []
+
+
+def _fg_row_from_response(res, *possible_keys):
+    if not isinstance(res, dict) or res.get("success") is False:
+        return None
+    for key in possible_keys:
+        value = res.get(key)
+        if isinstance(value, dict):
+            return _fg_clean_row(value)
+    # Some endpoints return the row directly instead of wrapping it.
+    if any(k in res for k in ("UserId", "Fullname", "Username", "BMI", "DailyNetGoal")):
+        return _fg_clean_row(res)
+    return None
+
+
+class _FastAPIDBProxy:
+    def commit(self):
+        return True
+
+    def rollback(self):
+        return True
+
+
+class _FastAPICursorProxy:
+
+    def __init__(self, bridge):
+        self.bridge = bridge
+        self._rows = []
+        self._one = None
+
+    def execute(self, query, params=()):
+        q = " ".join(str(query).lower().split())
+        params = params or ()
+        self._rows = []
+        self._one = None
+
+        try:
+            if "loginnnotice" in q or "loginnotice" in q:
+                user_id = params[0] if params else None
+                res = self.bridge._request("GET", f"/auth/login-notice/{user_id}")
+                if isinstance(res, dict) and res.get("success") and res.get("ShowLoginNotice", 0):
+                    self._one = {"LoginNotice": res.get("LoginNotice") or res.get("notice")}
+                return
+
+            if "showloginnotice" in q and q.startswith("update"):
+                user_id = params[0] if params else None
+                self.bridge._request("PUT", f"/auth/login-notice/{user_id}/clear")
+                return
+
+            if "dailynetgoal" in q and "from data_db" in q and "sum(" not in q:
+                user_id = params[0] if params else None
+                profile = self.bridge.get_user_complete_info(user_id) or {}
+                self._one = {"DailyNetGoal": profile.get("DailyNetGoal")}
+                return
+
+            # SELECT SUM(calories) AS total FROM food_db WHERE UserId = %s AND DATE(Created_at) = CURDATE()
+            if "sum(" in q and "food_db" in q:
+                user_id = params[0] if params else None
+                today = _FGDate.today().isoformat()
+                foods = self.bridge.get_user_food_entries_by_date(user_id, today) or []
+                total = sum(float(f.get("Calories") or f.get("calories") or 0) for f in foods)
+                self._one = {"total": total}
+                return
+
+            # Common profile SELECTs from data_db.
+            if "from data_db" in q and "where userid" in q and q.startswith("select"):
+                user_id = params[0] if params else None
+                self._one = self.bridge.get_user_complete_info(user_id)
+                return
+
+            # User exercises SELECT / COUNT through FastAPI
+            if "from user_exercises" in q and q.startswith("select"):
+                # -----------------------------------------------------
+                # CASE 0: Exercise details/image by exercise name
+                # Used by:
+                # SELECT Meaning, Steps, Benefits, Image
+                # FROM user_exercises
+                # WHERE Name = %s
+                # -----------------------------------------------------
+                if "where name" in q:
+                    exercise_name = str(params[0]).strip() if len(params) > 0 else ""
+                    rows = self.bridge.get_user_exercises(0) or []
+
+                    found = None
+                    for r in rows:
+                        row_name = r.get("Name") or r.get("name")
+                        if normalize_image_key(row_name) == normalize_image_key(exercise_name):
+                            found = r
+                            break
+
+                    self._one = found
+                    self._rows = [found] if found else []
+                    return
+
+                # -----------------------------------------------------
+                # CASE 1: COUNT(*) query used by exercise_hub cards
+                # Example params: (goal, level_name, program_name_filter)
+                # -----------------------------------------------------
+                if "count(*)" in q or "count(" in q:
+                    goal = str(params[0]).strip().lower() if len(params) > 0 else ""
+                    difficulty = str(params[1]).strip().lower() if len(params) > 1 else ""
+                    program_filter = str(params[2]).strip().lower() if len(params) > 2 else ""
+
+                    rows = self.bridge.get_user_exercises(0) or []
+
+                    filtered = []
+                    for r in rows:
+                        r_goal = str(r.get("Goal") or "").strip().lower()
+                        r_difficulty = str(r.get("Difficulty") or "").strip().lower()
+                        r_program = str(
+                            r.get("ProgramName") or r.get("ProgramName") or ""
+                        ).strip().lower()
+
+                        goal_match = r_goal == goal
+                        difficulty_match = r_difficulty == difficulty
+
+                        # Accept both naming styles
+                        program_match = True
+                        if program_filter:
+                            program_match = (
+                                    r_program == program_filter
+                                    or r_program == "normal" and program_filter == "normal"
+                                    or r_program == "condition" and program_filter in ("condition", "health condition")
+                                    or r_program == "health condition" and program_filter in ("condition",
+                                                                                              "health condition")
+                            )
+
+                        if goal_match and difficulty_match and program_match:
+                            filtered.append(r)
+
+                    self._one = {"total": len(filtered)}
+                    self._rows = [self._one]
+                    return
+
+                # -----------------------------------------------------
+                # CASE 2: WorkoutProgramScreen loads actual exercises
+                # Example params: (goal, level)
+                # -----------------------------------------------------
+                goal = str(params[0]).strip().lower() if len(params) > 0 else ""
+                difficulty = str(params[1]).strip().lower() if len(params) > 1 else ""
+
+                rows = self.bridge.get_user_exercises(0) or []
+
+                filtered = []
+                for r in rows:
+                    r_goal = str(r.get("Goal") or "").strip().lower()
+                    r_difficulty = str(r.get("Difficulty") or "").strip().lower()
+
+                    if r_goal == goal and r_difficulty == difficulty:
+                        filtered.append(r)
+
+                self._rows = filtered
+                self._one = filtered[0] if filtered else None
+                return
+
+            # Articles SELECTs.
+            if "from articles_db" in q and q.startswith("select"):
+                self._rows = self.bridge.get_all_articles() or []
+                self._one = self._rows[0] if self._rows else None
+                return
+
+            print("⚠️ FastAPI bridge: old raw SQL not migrated yet. Query skipped.")
+
+        except Exception as e:
+            print("FastAPI cursor proxy error:", e)
+            self._rows = []
+            self._one = None
+
+    def fetchone(self):
+        return self._one
+
+    def fetchall(self):
+        return self._rows
+
+class FastAPIAuthBridge:
+    """Compatibility bridge: old auth_tbl calls -> FastAPI/api_client."""
+    health_conditions = SUPPORTED_HEALTH_CONDITIONS
+
+    def __init__(self):
+        self.cursor = _FastAPICursorProxy(self)
+        self.db = _FastAPIDBProxy()
+
+    def _request(self, method, endpoint, **kwargs):
+        # Uses api_client's reusable request helper.
+        try:
+            return api_client._request(method, endpoint, **kwargs)
+        except Exception as e:
+            return {"success": False, "message": str(e)}
+
+    # ---------- Auth ----------
+    def update_last_login(self, user_id):
+        self._request("PUT", f"/auth/last-login/{user_id}")
+        return True
+
+    def is_account_deactivated(self, user_id):
+        res = self._request("GET", f"/auth/status/{user_id}")
+        if isinstance(res, dict) and res.get("success"):
+            return bool(res.get("is_deactivated") or res.get("deactivated") or res.get("account_status") == "deactivated")
+        return False
+
+    def get_deactivation_reason(self, user_id):
+        res = self._request("GET", f"/auth/status/{user_id}")
+        return res.get("reason") if isinstance(res, dict) else None
+
+    def get_user_id_by_email(self, email):
+        res = self._request("GET", "/auth/user-id-by-email", params={"email": email})
+        return res.get("UserId") or res.get("user_id") if isinstance(res, dict) else None
+
+    def username_exists(self, username):
+        res = self._request("GET", "/auth/username-exists", params={"username": username})
+        return bool(res.get("exists")) if isinstance(res, dict) and res.get("success") is not False else False
+
+    def email_exists(self, email):
+        res = self._request("GET", "/auth/email-exists", params={"email": email})
+        return bool(res.get("exists")) if isinstance(res, dict) and res.get("success") is not False else False
+
+    def verify_user_password(self, user_id, plain_password):
+        res = self._request("POST", "/auth/verify-password", json={"UserId": user_id, "Password": plain_password})
+        return bool(res.get("valid")) if isinstance(res, dict) else False
+
+    def update_password(self, user_id, new_plain_password):
+        res = self._request("PUT", f"/auth/password/{user_id}", json={"Password": new_plain_password})
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def get_email_by_user_id(self, user_id):
+        profile = self.get_user_complete_info(user_id) or {}
+        return profile.get("Email") or profile.get("email")
+
+    def insert_info(self, username, email, password, fullname, age, gender, height, weight,
+                    goal, activity, desired_weight, has_health_condition,
+                    specific_condition=None, photo_bytes=None, bmi_status=None):
+        res = api_client.register_user(
+            username=username,
+            email=email,
+            password=password,
+            fullname=fullname,
+            age=age,
+            gender=gender,
+            height=height,
+            weight=weight,
+            goal=goal,
+            activity_level=activity,
+            desired_weight=desired_weight,
+            has_health_conditions=has_health_condition,
+            what_health_conditions=specific_condition,
+        )
+        if not isinstance(res, dict) or not res.get("success"):
+            raise Exception(res.get("message", "Registration failed") if isinstance(res, dict) else "Registration failed")
+
+        user_id = res.get("UserId") or res.get("user_id")
+        if photo_bytes:
+            self.update_photo(user_id, photo_bytes)
+        return user_id, res.get("BMI"), res.get("BMIStatus"), res.get("DailyNetGoal")
+
+    # ---------- Profile ----------
+    def get_profile(self, user_id):
+        res = api_client.get_profile(user_id)
+        return _fg_row_from_response(res, "profile", "user", "data")
+
+    def get_user_complete_info(self, user_id):
+        return self.get_profile(user_id)
+
+    def get_user_profile_info(self, user_id):
+        return self.get_profile(user_id)
+
+    def get_user_goal_info(self, user_id):
+        p = self.get_profile(user_id) or {}
+        return {
+            "Goal": p.get("Goal"),
+            "DesiredWeight": p.get("DesiredWeight"),
+            "DailyNetGoal": p.get("DailyNetGoal"),
+            "Weight": p.get("Weight"),
+            "Height": p.get("Height"),
+            "Age": p.get("Age"),
+            "Gender": p.get("Gender"),
+            "ActivityLevel": p.get("ActivityLevel"),
+            "HasHealthConditions": p.get("HasHealthConditions"),
+            "WhatHealthConditions": p.get("WhatHealthConditions"),
+        } if p else None
+
+    def get_user_fullname(self, user_id):
+        p = self.get_profile(user_id) or {}
+        return p.get("Fullname") or p.get("fullname") or p.get("name")
+
+    def get_user_photo(self, user_id):
+        p = self.get_profile(user_id) or {}
+        return _fg_decode_blob(p.get("Photo") or p.get("photo"))
+
+    def update_photo(self, user_id, photo_bytes):
+        res = self._request("PUT", f"/profile/{user_id}/photo", json={"Photo": _fg_b64(photo_bytes)})
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def update_user_profile(
+        self,
+        user_id,
+        username,
+        fullname,
+        age,
+        gender,
+        height,
+        weight,
+        activity,
+        has_condition,
+        condition=None
+    ):
+        res = api_client.update_profile(
+            user_id=user_id,
+            username=username,
+            fullname=fullname,
+            age=int(age),
+            gender=gender,
+            height=float(height),
+            weight=float(weight),
+            activity_level=activity,
+            has_health_conditions=has_condition,
+            what_health_conditions=condition
+        )
+
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def get_bmi_and_daily_goal(self, user_id):
+        p = self.get_profile(user_id) or {}
+        return p.get("BMI"), p.get("BMIStatus"), p.get("DailyNetGoal")
+
+    def get_user_goal(self, user_id):
+        p = self.get_profile(user_id) or {}
+        goal = (p.get("Goal") or "").strip().lower().replace(" ", "_")
+        condition_text = p.get("HasHealthConditions") or "No"
+        return {"goal": goal, "condition": condition_text == "Yes"} if p else None
+
+    def update_user_goals(self, user_id, goal, desired_weight, daily_goal):
+        res = self._request("PUT", f"/profile/{user_id}/goals", json={
+            "Goal": goal,
+            "DesiredWeight": desired_weight,
+            "DailyNetGoal": daily_goal,
+        })
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def clear_user_saved_exercises(self, user_id):
+        res = self._request("DELETE", f"/exercises/saved/user/{user_id}")
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def calculate_daily_goal(self, weight, height, age, gender, activity, goal,
+                             desired_weight=None, health_condition=None):
+        res = self._request("POST", "/profile/calculate-daily-goal", json={
+            "Weight": weight,
+            "Height": height,
+            "Age": age,
+            "Gender": gender,
+            "ActivityLevel": activity,
+            "Goal": goal,
+            "DesiredWeight": desired_weight,
+            "WhatHealthConditions": health_condition,
+        })
+        if isinstance(res, dict) and res.get("success"):
+            return res.get("DailyNetGoal") or res.get("daily_goal")
+        # fallback calculator so UI preview still works
+        weight = float(weight); height = float(height); age = int(age)
+        bmr = (10 * weight) + (6.25 * height) - (5 * age) + (5 if str(gender).lower() == "male" else -161)
+        factor = {"not very active": 1.2, "lightly active": 1.375, "active": 1.55, "very active": 1.725}.get(str(activity).lower(), 1.2)
+        tdee = bmr * factor
+        g = normalize_goal(goal)
+
+        try:
+            desired_weight = float(desired_weight) if desired_weight is not None else None
+        except Exception:
+            desired_weight = None
+
+        if desired_weight is not None:
+            weight_diff = desired_weight - weight
+        else:
+            weight_diff = 0
+
+        adjustment_per_kg = 20
+        weight_gap_adjustment = abs(weight_diff) * adjustment_per_kg
+
+        if g == "lose_weight":
+            if desired_weight is not None and desired_weight < weight:
+                tdee -= weight_gap_adjustment
+            else:
+                tdee -= 300
+
+        elif g == "gain_weight":
+            if desired_weight is not None and desired_weight > weight:
+                tdee += weight_gap_adjustment
+            else:
+                tdee += 300
+
+        elif g in ("gain_muscle", "gain_muscles"):
+            tdee += 300
+
+        return int(max(1200, min(tdee, 4500)))
+
+    def recalculate_daily_goal(self, *args, **kwargs):
+        if args:
+            field_names = [
+                "weight",
+                "height",
+                "age",
+                "gender",
+                "activity",
+                "goal",
+                "desired_weight",
+                "health_condition",
+            ]
+
+            for key, value in zip(field_names, args):
+                kwargs[key] = value
+
+        return self.calculate_daily_goal(**kwargs)
+
+    # ---------- Food ----------
+    def insert_food(self, user_id, food_name, quantity, meal_category, calories):
+        res = api_client.create_food(user_id, food_name, quantity, meal_category, calories)
+        return res.get("FoodId") or res.get("food_id") if isinstance(res, dict) and res.get("success") else None
+
+    def get_user_food_entries_by_date(self, user_id, date_str):
+        res = api_client.get_foods_by_date(user_id, date_str)
+        return _fg_rows_from_response(res, "foods", "data")
+
+    def delete_food_entry_by_id(self, food_id):
+        res = api_client.delete_food(food_id)
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def update_food_entry_by_id(self, payload):
+        res = api_client.update_food(payload["FoodId"], payload["FoodName"], payload["FoodQuantity"], payload["MealCategory"], payload["Calories"])
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def get_food_calories(self, food_name, grams):
+        res = self._request("GET", "/foods/calories", params={"food_name": food_name, "grams": grams})
+        return res.get("calories", 0) if isinstance(res, dict) else 0
+
+    # ---------- Posts ----------
+    def _normalize_posts(self, rows):
+        return [_fg_clean_row(r) for r in rows or []]
+
+    def get_all_posts(self):
+        res = api_client.get_all_posts()
+        return self._normalize_posts(_fg_rows_from_response(res, "posts", "data"))
+
+    def get_user_posts(self, user_id):
+        res = api_client.get_user_posts(user_id)
+        return self._normalize_posts(_fg_rows_from_response(res, "posts", "data"))
+
+    def get_post_by_id(self, post_id):
+        res = api_client.get_post(post_id)
+        return _fg_row_from_response(res, "post", "data")
+
+    def create_post(self, user_id, text, image_bytes=None, audience="Public"):
+        if image_bytes:
+            res = self._request("POST", "/posts/with-image", data={
+                "UserId": str(user_id),
+                "PostText": text,
+                "Audience": audience,
+            }, files={"image": ("post.png", image_bytes, "image/png")})
+        else:
+            res = api_client.create_post(user_id, text, audience)
+        return res.get("PostId") or res.get("post_id") if isinstance(res, dict) and res.get("success") else None
+
+    def update_post_content(self, post_id, new_content):
+        res = api_client.update_post(post_id, new_content)
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def update_post_audience(self, post_id, new_audience):
+        res = api_client.update_post_audience(post_id, new_audience)
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def delete_post(self, post_id):
+        res = api_client.delete_post(post_id)
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def update_post_image(self, post_id, image_bytes):
+        res = self._request("PUT", f"/posts/{post_id}/image", files={"image": ("post.png", image_bytes, "image/png")})
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def remove_post_image(self, post_id):
+        res = self._request("DELETE", f"/posts/{post_id}/image")
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    # ---------- Articles ----------
+    def get_all_articles(self):
+        res = api_client.get_articles()
+        return _fg_rows_from_response(res, "articles", "data")
+
+    def add_article_to_db(self, article_data):
+        res = api_client.create_article(**article_data)
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def update_article(self, article_id, article_data):
+        res = api_client.update_article(article_id, **article_data)
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def delete_article(self, article_id):
+        res = api_client.delete_article(article_id)
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def save_article(self, user_id, article):
+        res = api_client.save_article(user_id, article)
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def get_saved_articles(self, user_id):
+        res = api_client.get_saved_articles(user_id)
+        return _fg_rows_from_response(res, "saved_articles", "articles", "data")
+
+    def delete_saved_article(self, saved_id):
+        res = api_client.delete_saved_article(saved_id)
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def get_saved_article_id(self, user_id, title):
+        for article in self.get_saved_articles(user_id):
+            if article.get("title") == title or article.get("Title") == title:
+                return article.get("SavedId") or article.get("saved_id")
+        return None
+
+    def update_saved_articles_by_article_id(self, article_id, article_data):
+        res = self._request("PUT", f"/articles/saved/by-article/{article_id}", json=article_data)
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def delete_saved_articles_by_article_id(self, article_id):
+        res = self._request("DELETE", f"/articles/saved/by-article/{article_id}")
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    # ---------- Exercises ----------
+    def _exercise_request(self, method, endpoint, **kwargs):
+        # Try plural first, then singular because your backend currently used /exercise.
+        res = self._request(method, endpoint, **kwargs)
+        if isinstance(res, dict) and res.get("status_code") == 404 and endpoint.startswith("/exercises"):
+            res = self._request(method, endpoint.replace("/exercises", "/exercise", 1), **kwargs)
+        return res
+
+    def get_user_exercises(self, user_id):
+        res = self._exercise_request("GET", f"/exercises/user/{user_id}")
+        return _fg_rows_from_response(res, "exercises", "data")
+
+    def get_saved_exercises(self, user_id):
+        res = self._exercise_request("GET", f"/exercises/saved/user/{user_id}")
+        return _fg_rows_from_response(res, "saved_exercises", "exercises", "data")
+
+    def add_saved_exercise(self, user_id, ex, program_name, user_exercise_id=None):
+        res = self._exercise_request("POST", "/exercises/saved", json={
+            "UserId": user_id,
+            "UserExerciseId": user_exercise_id,
+            "name": ex.get("name") or ex.get("Name"),
+            "difficulty": ex.get("difficulty") or ex.get("Difficulty"),
+            "program_name": program_name,
+            "sets": int(ex.get("sets") or ex.get("Sets") or 3),
+            "reps": int(str(ex.get("reps") or ex.get("Reps") or 12).split()[0]) if str(ex.get("reps") or ex.get("Reps") or "12").split()[0].isdigit() else 12,
+            "rest_seconds": str(ex.get("rest") or ex.get("RestSeconds") or 30),
+        })
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def remove_saved_exercise(self, user_id, name):
+        # Existing API deletes by saved_exercise_id, so this finds by name first.
+        for row in self.get_saved_exercises(user_id):
+            if (row.get("name") or row.get("Name")) == name:
+                saved_id = row.get("SavedExerciseId") or row.get("SavedId") or row.get("id")
+                res = self._exercise_request("DELETE", f"/exercises/saved/{saved_id}")
+                return bool(res.get("success")) if isinstance(res, dict) else False
+        return False
+
+    # ---------- Chat ----------
+    def get_or_create_chat(self, user_id):
+        res = api_client.start_chat(user_id)
+        return res.get("chat_id") if isinstance(res, dict) and res.get("success") else None
+
+    def get_chat_messages(self, chat_id, user_id=None):
+        res = api_client.get_messages(chat_id)
+        return _fg_rows_from_response(res, "messages", "data")
+
+    def save_message(self, chat_id, role, content):
+        res = api_client.create_message(chat_id, role, content)
+        return res.get("message_id") if isinstance(res, dict) and res.get("success") else None
+
+    def save_message_thread_safe(self, chat_id, role, content):
+        return self.save_message(chat_id, role, content)
+
+    def delete_message(self, message_id):
+        res = api_client.delete_message(message_id)
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def delete_all_messages(self, chat_id):
+        res = self._request("DELETE", f"/chat/messages/chat/{chat_id}")
+        return bool(res.get("success")) if isinstance(res, dict) else False
+
+    def chat_belongs_to_user(self, chat_id, user_id):
+        chats = api_client.get_user_chats(user_id)
+        rows = _fg_rows_from_response(chats, "chats", "data")
+        return any(str(c.get("chat_id")) == str(chat_id) for c in rows)
+
+    # ---------- Admin ----------
+    def _admin_post(self, endpoint, default=None, args=None, kwargs=None):
+        """
+        Safe admin request helper.
+        If FastAPI admin endpoint is missing/down, return default instead of crashing.
+        """
+        payload = {}
+
+        if args is not None or kwargs is not None:
+            payload = {
+                "args": args or [],
+                "kwargs": kwargs or {}
+            }
+
+        res = self._request(
+            "POST",
+            endpoint,
+            json=payload if payload else None
+        )
+
+        if not isinstance(res, dict):
+            return default
+
+        if res.get("success") is False:
+            return default
+
+        return res.get("data", default)
+
+
+    def get_active_feedwall_users_today(self):
+        data = self._admin_post(
+            "/admin/get-active-feedwall-users-today",
+            default=0
+        )
+
+        if isinstance(data, dict):
+            return (
+                data.get("active_feedwall_users")
+                or data.get("count")
+                or data.get("total")
+                or 0
+            )
+
+        if isinstance(data, int):
+            return data
+
+        return 0
+
+
+    def get_feedwall_users_today(self):
+        data = self._admin_post(
+            "/admin/get-feedwall-users-today",
+            default=[]
+        )
+
+        if isinstance(data, list):
+            return [_fg_clean_row(row) for row in data]
+
+        return []
+
+
+    def auto_deactivate_inactive_accounts(self):
+        data = self._admin_post(
+            "/admin/auto-deactivate-inactive-accounts",
+            default=False
+        )
+
+        return bool(data)
+
+
+    def get_active_accounts(self):
+        data = self._admin_post(
+            "/admin/get-active-accounts",
+            default=[]
+        )
+
+        if isinstance(data, list):
+            return [_fg_clean_row(row) for row in data]
+
+        return []
+
+
+    def get_violator_users(self):
+        data = self._admin_post(
+            "/admin/get-violator-users",
+            default=[]
+        )
+
+        if isinstance(data, list):
+            return [_fg_clean_row(row) for row in data]
+
+        return []
+
+
+    def get_deactivated_accounts(self):
+        data = self._admin_post(
+            "/admin/get-deactivated-accounts",
+            default=[]
+        )
+
+        if isinstance(data, list):
+            return [_fg_clean_row(row) for row in data]
+
+        return []
+
+    def get_posts_today_by_user(self, user_id):
+        data = self._admin_post(
+            "/admin/get-posts-today-by-user",
+            default=[],
+            args=[user_id]
+        )
+
+        if isinstance(data, list):
+            return [_fg_clean_row(row) for row in data]
+
+        return []
+
+    def get_posts_by_user_and_date(self, user_id, selected_date):
+        if hasattr(selected_date, "isoformat"):
+            selected_date = selected_date.isoformat()
+
+        data = self._admin_post(
+            "/admin/get-posts-by-user-and-date",
+            default=[],
+            args=[user_id, selected_date]
+        )
+
+        if isinstance(data, list):
+            return [_fg_clean_row(row) for row in data]
+
+        return []
+
+
+    def increment_user_violation(self, user_id):
+        data = self._admin_post(
+            "/admin/increment-user-violation",
+            default=0,
+            args=[user_id]
+        )
+
+        if isinstance(data, int):
+            return data
+
+        return 0
+
+
+    def set_login_notice(self, user_id, notice):
+        data = self._admin_post(
+            "/admin/set-login-notice",
+            default=False,
+            args=[user_id, notice]
+        )
+
+        return bool(data)
+
+    # ---------- Admin / reports: require matching FastAPI endpoints ----------
+    def __getattr__(self, name):
+        def _missing(*args, **kwargs):
+            endpoint_name = name.replace("_", "-")
+
+            res = self._request(
+                "POST",
+                f"/admin/{endpoint_name}",
+                json={
+                    "args": args,
+                    "kwargs": kwargs
+                }
+            )
+
+            if isinstance(res, dict) and res.get("success"):
+                return res.get("data", True)
+
+            # Safer fallback so admin screens do not crash.
+            print(
+                f"⚠️ Admin method not fully migrated: auth_tbl.{name}(). "
+                f"Expected endpoint: /admin/{endpoint_name}"
+            )
+
+            if name.startswith("get_"):
+                return []
+
+            if name.startswith("count_"):
+                return 0
+
+            if name.startswith("auto_"):
+                return False
+
+            return False
+
+        return _missing
+
+
+# IMPORTANT: this is NOT my_connector.auth_tbl anymore.
+# It is a FastAPI bridge so the current UI code can keep working while you migrate screen by screen.
+auth_tbl = FastAPIAuthBridge()
+# =========================================================
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+EXERCISE_PIC_DIR = os.path.join(BASE_DIR, "exercisepic")
+
+def asset_path(*parts):
+    return os.path.join(BASE_DIR, *parts)
+
+
+def normalize_image_key(value):
+    if not value:
+        return ""
+
+    value = str(value).lower().strip()
+    value = os.path.splitext(value)[0]
+    value = value.replace("-", " ").replace("_", " ")
+    value = re.sub(r"\s*\|\s*(left|right|left\s*&\s*right).*", "", value)
+    value = re.sub(r"[^a-z0-9 ]+", "", value)
+    value = " ".join(value.split())
+
+    if value.endswith("s"):
+        value = value[:-1]
+
+    return value
 
 def normalize_goal(goal):
     if not goal:
@@ -101,7 +1066,7 @@ def build_exercise_image_index():
             continue
 
         name = os.path.splitext(file)[0]
-        normalized = normalize_exercise_name(name)
+        normalized = normalize_image_key(name)
 
         image_index[normalized] = os.path.join(base_dir, file)
 
@@ -138,13 +1103,106 @@ def load_image_blob(image_path: str):
         with open(DEFAULT_IMAGE, "rb") as f:
             return f.read()
 
-# ---------------------------------------
-# NORMALIZE IMAGE MAP KEYS (IMPORTANT)
-# ---------------------------------------
-NORMALIZED_IMAGE_MAP = {
-    normalize_exercise_name(name): path
-    for name, path in EXERCISE_IMAGE_MAP.items()
-}
+NORMALIZED_IMAGE_MAP = {}
+
+for name, path in EXERCISE_IMAGE_MAP.items():
+    key = normalize_image_key(name)
+
+    if os.path.isabs(path):
+        final_path = path
+    else:
+        final_path = asset_path(path)
+
+    NORMALIZED_IMAGE_MAP[key] = final_path
+
+def get_local_exercise_image_path(exercise_name, image_value=None):
+    from kivy.app import App
+    import hashlib
+
+    exercise_key = normalize_image_key(exercise_name)
+
+    # 1. If DB/API gives image blob
+    if isinstance(image_value, (bytes, bytearray)):
+        try:
+            img = bytes(image_value)
+
+            if img.startswith(b"\xff\xd8\xff"):
+                ext = ".jpg"
+            elif img.startswith(b"\x89PNG"):
+                ext = ".png"
+            elif img.startswith(b"RIFF"):
+                ext = ".webp"
+            else:
+                ext = ".png"
+
+            cache_dir = os.path.join(
+                App.get_running_app().user_data_dir,
+                "exercise_cache"
+            )
+            os.makedirs(cache_dir, exist_ok=True)
+
+            filename = hashlib.md5(img).hexdigest() + ext
+            image_path = os.path.join(cache_dir, filename)
+
+            if not os.path.exists(image_path):
+                with open(image_path, "wb") as f:
+                    f.write(img)
+
+            return image_path
+
+        except Exception as e:
+            print("Exercise blob image error:", e)
+
+    # 2. If DB/API gives filename or path
+    if isinstance(image_value, str) and image_value.strip():
+        img_str = image_value.strip()
+
+        possible_paths = [
+            img_str,
+            asset_path(img_str),
+            asset_path("exercisepic", img_str),
+        ]
+
+        for path in possible_paths:
+            if os.path.exists(path):
+                return path
+
+    # 3. Check exercise_image_map.py
+    mapped = NORMALIZED_IMAGE_MAP.get(exercise_key)
+    if mapped and os.path.exists(mapped):
+        return mapped
+
+    # 4. Search inside exercisepic folder
+    pic_dir = asset_path("exercisepic")
+
+    if os.path.isdir(pic_dir):
+        for file in os.listdir(pic_dir):
+            if not file.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+                continue
+
+            file_key = normalize_image_key(file)
+
+            if (
+                    file_key == exercise_key
+                    or file_key in exercise_key
+                    or exercise_key in file_key
+            ):
+                return os.path.join(pic_dir, file)
+
+    # 5. Fallback only if no matching image exists
+    fallback_paths = [
+        asset_path("exercisepic", "default.png"),
+        asset_path("exercisepic", "profile_default.png"),
+        asset_path("exerpic_default.png"),
+        asset_path("profile_default.png"),
+        "profile_default.png",
+    ]
+
+    for fallback in fallback_paths:
+        if os.path.exists(fallback):
+            return fallback
+
+    return "profile_default.png"
 
 FILIPINO_FOODS = {}
 
@@ -1783,8 +2841,8 @@ class dashboardScreen(MDScreen):
         # Profile photo
         if post["Photo"]:
             photo_data = io.BytesIO(post["Photo"])
-            tex = CoreImage(photo_data, ext="png").texture
-            card.ids.p_user_img.texture = tex
+            text = CoreImage(photo_data, ext="png").texture
+            card.ids.p_user_img.texture = text
         else:
             card.ids.p_user_img.source = "profile_default.png"
 
@@ -3528,47 +4586,22 @@ class WorkoutLogScreen(MDScreen):
         self._user_deleted = False
 
     def get_exercise_image_path(self, exercise_name):
-        from kivy.app import App
-        import hashlib, os
+        try:
+            rows = auth_tbl.get_user_exercises(0) or []
 
-        auth_tbl.cursor.execute(
-            """
-            SELECT Image
-            FROM user_exercises
-            WHERE Name = %s
-            LIMIT 1
-            """,
-            (exercise_name,)
-        )
+            for row in rows:
+                row_name = row.get("Name") or row.get("name")
 
-        row = auth_tbl.cursor.fetchone()
+                if normalize_image_key(row_name) == normalize_image_key(exercise_name):
+                    return get_local_exercise_image_path(
+                        exercise_name,
+                        row.get("Image")
+                    )
 
-        # fallback
-        if not row or not row["Image"]:
-            return "exercisepic/default.png"
+        except Exception as e:
+            print("Exercise image lookup error:", e)
 
-        img = row["Image"]
-
-        if not isinstance(img, (bytes, bytearray)):
-            return "exercisepic/default.png"
-
-        # cache directory
-        cache_dir = os.path.join(
-            App.get_running_app().user_data_dir,
-            "exercise_cache"
-        )
-        os.makedirs(cache_dir, exist_ok=True)
-
-        # unique filename by image content
-        filename = hashlib.md5(img).hexdigest() + ".png"
-        image_path = os.path.join(cache_dir, filename)
-
-        # write once
-        if not os.path.exists(image_path):
-            with open(image_path, "wb") as f:
-                f.write(img)
-
-        return image_path
+        return get_local_exercise_image_path(exercise_name)
 
     def show_admin_deleted_exercise_notice(self):
         notice = (
@@ -4494,43 +5527,22 @@ class WorkoutProgramScreen(MDScreen):
             container.add_widget(card)
 
     def get_exercise_image_path(self, exercise_name):
-        from kivy.app import App
-        import hashlib, os
+        try:
+            rows = auth_tbl.get_user_exercises(0) or []
 
-        auth_tbl.cursor.execute(
-            """
-            SELECT Image
-            FROM user_exercises
-            WHERE Name = %s
-            LIMIT 1
-            """,
-            (exercise_name,)
-        )
+            for row in rows:
+                row_name = row.get("Name") or row.get("name")
 
-        row = auth_tbl.cursor.fetchone()
+                if normalize_image_key(row_name) == normalize_image_key(exercise_name):
+                    return get_local_exercise_image_path(
+                        exercise_name,
+                        row.get("Image")
+                    )
 
-        if not row or not row["Image"]:
-            return "exercisepic/default.png"
+        except Exception as e:
+            print("Exercise image lookup error:", e)
 
-        img = row["Image"]
-
-        if not isinstance(img, (bytes, bytearray)):
-            return "exercisepic/default.png"
-
-        cache_dir = os.path.join(
-            App.get_running_app().user_data_dir,
-            "exercise_cache"
-        )
-        os.makedirs(cache_dir, exist_ok=True)
-
-        filename = hashlib.md5(img).hexdigest() + ".png"
-        image_path = os.path.join(cache_dir, filename)
-
-        if not os.path.exists(image_path):
-            with open(image_path, "wb") as f:
-                f.write(img)
-
-        return image_path
+        return get_local_exercise_image_path(exercise_name)
 
     def open_exercise_detail(self, exercise):
         screen = self.manager.get_screen("exercise_detail_screen")
@@ -4820,102 +5832,82 @@ class ExerciseDetailScreen(MDScreen):
 
     def set_exercise(self, exercise):
         self.current_exercise = exercise
-        name = exercise.get("name", "")
+
+        # Support both dict and string input.
+        if isinstance(exercise, dict):
+            name = exercise.get("name") or exercise.get("Name") or ""
+            base_data = exercise
+        else:
+            name = str(exercise or "")
+            base_data = {}
 
         if not name:
             print("❌ Exercise name missing")
             return
 
-        # ----------------------------
-        # FETCH DETAILS FROM DATABASE
-        # ----------------------------
-        auth_tbl.cursor.execute(
-            """
-            SELECT Meaning, Steps, Benefits, Image
-            FROM user_exercises
-            WHERE Name = %s
-            ORDER BY UserId IS NOT NULL
-            LIMIT 1
-            """,
-            (name,)
-        )
+        # Fetch full exercise details from FastAPI bridge.
+        row = None
 
-        row = auth_tbl.cursor.fetchone()
+        try:
+            rows = auth_tbl.get_user_exercises(0) or []
+
+            for r in rows:
+                row_name = r.get("Name") or r.get("name")
+
+                if normalize_image_key(row_name) == normalize_image_key(name):
+                    row = r
+                    break
+
+        except Exception as e:
+            print("Exercise detail fetch error:", e)
 
         if not row:
-            print(f"❌ No details found in DB for exercise: {name}")
-            return
+            row = base_data
 
-        # ----------------------------
-        # SET TEXT CONTENT
-        # ----------------------------
+        # Support both old lowercase keys and API uppercase keys.
+        meaning = (
+                row.get("Meaning")
+                or row.get("meaning")
+                or row.get("description")
+                or row.get("Description")
+                or ""
+        )
+
+        steps = (
+                row.get("Steps")
+                or row.get("steps")
+                or ""
+        )
+
+        benefits = (
+                row.get("Benefits")
+                or row.get("benefits")
+                or ""
+        )
+
+        image_value = row.get("Image")
+
+        # Text content
         self.ids.exercise_title.text = name
-        self.ids.exercise_meaning.text = row["Meaning"] or ""
+        self.ids.exercise_meaning.text = meaning
 
         self.ids.exercise_steps.text = "\n".join(
-            f"{i + 1}. {step}"
-            for i, step in enumerate((row["Steps"] or "").splitlines())
+            f"{i + 1}. {step.strip()}"
+            for i, step in enumerate(str(steps).splitlines())
+            if step.strip()
         )
 
         self.ids.exercise_benefits.text = "\n".join(
-            f"• {benefit}"
-            for benefit in (row["Benefits"] or "").splitlines()
+            f"• {benefit.strip()}"
+            for benefit in str(benefits).splitlines()
+            if benefit.strip()
         )
 
-        # ----------------------------
-        # IMAGE (BLOB bytes → file → show)
-        # ----------------------------
-        from kivy.app import App
-        import hashlib
+        # Image content
+        image_path = get_local_exercise_image_path(name, image_value)
 
-        image_widget = self.ids.exercise_image
-
-        img = row["Image"]
-
-        # default fallback
-        image_path = os.path.join("exercisepic", "default.png")
-
-        if img:
-            try:
-                # If it's bytes/blob (most likely in your case)
-                if isinstance(img, (bytes, bytearray)):
-                    # detect extension by signature
-                    if img.startswith(b"\xff\xd8\xff"):
-                        ext = ".jpg"
-                    elif img.startswith(b"\x89PNG"):
-                        ext = ".png"
-                    else:
-                        ext = ".img"
-
-                    # save into app writable folder
-                    cache_dir = os.path.join(App.get_running_app().user_data_dir, "exercise_cache")
-                    os.makedirs(cache_dir, exist_ok=True)
-
-                    # unique filename based on content
-                    fname = hashlib.md5(img).hexdigest() + ext
-                    image_path = os.path.join(cache_dir, fname)
-
-                    # write only if not exists
-                    if not os.path.exists(image_path):
-                        with open(image_path, "wb") as f:
-                            f.write(img)
-
-                else:
-                    # If DB stored a filename/path (string)
-                    image_file = str(img).strip()
-                    image_path = os.path.join("exercisepic", image_file)
-
-            except Exception as e:
-                print("❌ Image load error:", e)
-                image_path = os.path.join("exercisepic", "default.png")
-
-        image_widget.source = image_path
-        image_widget.reload()
-
-        # ----------------------------
-        # FAVORITE STATUS
-        # ----------------------------
-        self.check_if_saved()
+        self.ids.exercise_image.source = image_path
+        self.ids.exercise_image.reload()
 
     def check_if_saved(self):
         if not self.user_id or not self.current_exercise:
@@ -4999,6 +5991,10 @@ class ProfileScreen(MDScreen):
     # LOAD USER PROFILE INFORMATION
     def load_profile_data(self):
         if not self.user_id:
+            app = MDApp.get_running_app()
+            self.user_id = getattr(app, "current_user_id", None)
+
+        if not self.user_id:
             print("No user_id passed to ProfileScreen")
             return
 
@@ -5011,15 +6007,16 @@ class ProfileScreen(MDScreen):
                 texture = CoreImage(buffer, ext="png").texture
                 self.ids.user_profile_picture.source = ""
                 self.ids.user_profile_picture.texture = texture
-
             else:
-                # If no photo exists, load a default image
-                print("User has no profile image, using default.")
+                self.ids.user_profile_picture.texture = None
                 self.ids.user_profile_picture.source = "profile_default.png"
+                self.ids.user_profile_picture.reload()
 
         except Exception as e:
             print("Error loading profile photo:", e)
+            self.ids.user_profile_picture.texture = None
             self.ids.user_profile_picture.source = "profile_default.png"
+            self.ids.user_profile_picture.reload()
 
         # LOAD NAME
         try:
@@ -5031,27 +6028,54 @@ class ProfileScreen(MDScreen):
 
         # LOAD GOAL DATA
         try:
-            query = """
-                SELECT Goal, DailyNetGoal, DesiredWeight, BMI
-                FROM data_db
-                WHERE UserId = %s
-            """
-            auth_tbl.cursor.execute(query, (self.user_id,))
-            result = auth_tbl.cursor.fetchone()
+            profile = auth_tbl.get_user_goal_info(self.user_id)
 
-            if result:
-                fitness_goal = result["Goal"] or "N/A"
-                daily_calorie = result["DailyNetGoal"] or 0
-                goal_weight = result["DesiredWeight"] or 0
-                bmi = result["BMI"] or 0
+            print("DEBUG PROFILE GOAL INFO:", profile)
 
-                self.ids.fitness_goal_label.text = fitness_goal
-                self.ids.daily_calorie_label.text = f"{daily_calorie:,.0f} cal"
-                self.ids.desired_weight_label.text = f"{int(goal_weight)} kg"
-                self.ids.bmi_label.text = f"BMI: {bmi:.2f}"  # Adding BMI label, non-editable
+            if not profile:
+                self.ids.fitness_goal_label.text = "N/A"
+                self.ids.daily_calorie_label.text = "0 cal"
+                self.ids.desired_weight_label.text = "0 kg"
+                if "bmi_label" in self.ids:
+                    self.ids.bmi_label.text = "BMI: 0.00"
+                return
 
-        except Exception:
-            pass
+            fitness_goal = profile.get("Goal") or "N/A"
+            daily_calorie = profile.get("DailyNetGoal") or 0
+            goal_weight = profile.get("DesiredWeight") or 0
+
+            # BMI is not included in get_user_goal_info(), so get full profile for BMI
+            full_profile = auth_tbl.get_user_complete_info(self.user_id) or {}
+            bmi = full_profile.get("BMI") or 0
+
+            # Convert safely
+            try:
+                daily_calorie = float(daily_calorie)
+            except Exception:
+                daily_calorie = 0
+
+            try:
+                goal_weight = float(goal_weight)
+            except Exception:
+                goal_weight = 0
+
+            try:
+                bmi = float(bmi)
+            except Exception:
+                bmi = 0
+
+            # Make goal text cleaner
+            goal_display = str(fitness_goal).replace("_", " ").title()
+
+            self.ids.fitness_goal_label.text = goal_display
+            self.ids.daily_calorie_label.text = f"{daily_calorie:,.0f} cal"
+            self.ids.desired_weight_label.text = f"{goal_weight:.0f} kg"
+
+            if "bmi_label" in self.ids:
+                self.ids.bmi_label.text = f"BMI: {bmi:.2f}"
+
+        except Exception as e:
+            print("PROFILE GOAL LOADING ERROR:", e)
 
     # PHOTO CROP
     def make_image_circle(self, path):
@@ -5701,42 +6725,31 @@ class ProfileScreen(MDScreen):
                 else:
                     bmi_status = "Obese"
 
-                # ---------- UPDATE PROFILE ----------
-                sql = """
-                    UPDATE data_db
-                    SET Username=%s,
-                        Fullname=%s,
-                        Age=%s,
-                        Gender=%s,
-                        Height=%s,
-                        Weight=%s,
-                        ActivityLevel=%s,
-                        HasHealthConditions=%s,
-                        WhatHealthConditions=%s,
-                        BMI=%s,
-                        BMIStatus=%s,
-                        DailyNetGoal=%s,
-                        Updated_at = NOW()
-                    WHERE UserId=%s
-                """
+                # ---------- UPDATE PROFILE THROUGH FASTAPI ----------
+                updated = auth_tbl.update_user_profile(
+                    user_id=self.user_id,
+                    username=username,
+                    fullname=fullname,
+                    age=age,
+                    gender=gender,
+                    height=height,
+                    weight=weight,
+                    activity=activity,
+                    has_condition=has_condition,
+                    condition=condition
+                )
 
-                auth_tbl.cursor.execute(sql, (
-                    username,
-                    fullname,
-                    age,
-                    gender,
-                    height,
-                    weight,
-                    activity,
-                    has_condition,
-                    condition,
-                    new_bmi,
-                    bmi_status,
-                    round(new_daily_goal),
-                    self.user_id
-                ))
+                if not updated:
+                    self.show_snackbar("Failed to update profile.", success=False)
+                    return
 
-                auth_tbl.db.commit()
+                # ---------- UPDATE GOAL VALUES / DAILY CALORIE ----------
+                auth_tbl.update_user_goals(
+                    self.user_id,
+                    goal,
+                    desired_weight,
+                    round(new_daily_goal)
+                )
 
                 # 🔥 CLEAR SAVED EXERCISES IF CONDITION CHANGED
                 if condition_changed:
@@ -7786,11 +8799,7 @@ class ManageActiveAccountScreen(MDScreen):
             card.ids.email.text = row["Email"]
 
             last_login = row.get("LastLogin")
-            if last_login:
-                formatted = last_login.strftime("%B %d, %Y | %I:%M %p")
-                card.ids.last_login.text = f"Last Login: {formatted}"
-            else:
-                card.ids.last_login.text = "Last Login: Never"
+            card.ids.last_login.text = f"Last Login: {format_last_login(last_login)}"
 
             account_list.add_widget(card)
 
@@ -7893,11 +8902,7 @@ class ManageDeactivatedAccountScreen(MDScreen):
                 card.ids.reason.text_color = (0.8, 0.1, 0.1, 1)
 
                 last_login = row.get("LastLogin")
-                if last_login:
-                    formatted = last_login.strftime("%B %d, %Y | %I:%M %p")
-                    card.ids.last_login.text = f"Last Login: {formatted}"
-                else:
-                    card.ids.last_login.text = "Last Login: Never"
+                card.ids.last_login.text = f"Last Login: {format_last_login(last_login)}"
 
             account_list.add_widget(card)
 
@@ -8617,42 +9622,41 @@ class AdminWorkoutProgramScreen(MDScreen):
 
         db_goal = normalize_goal(self.goal)
 
-        auth_tbl.cursor.execute(
-            """
-            SELECT
-                Name,
-                Sets,
-                Reps,
-                RestSeconds,
-                Meaning,
-                Steps,
-                Benefits,
-                ProgramName,
-                Image
-            FROM user_exercises
-            WHERE UserId = 0
-              AND Goal = %s
-              AND Difficulty = %s
-              AND (IsDeleted = 0 OR IsDeleted IS NULL)
-            ORDER BY Created_at ASC
-            """,
-            (db_goal, self.level)
-        )
+        # Use FastAPI bridge instead of direct old SQL image logic
+        rows = auth_tbl.get_user_exercises(0) or []
 
-        rows = auth_tbl.cursor.fetchall()
-
+        filtered_rows = []
         for row in rows:
-            bucket = normalize_program_name(row["ProgramName"])
+            row_goal = str(row.get("Goal") or "").strip().lower()
+            row_level = str(row.get("Difficulty") or "").strip().lower()
+            is_deleted = row.get("IsDeleted")
+
+            if (
+                    row_goal == str(db_goal).strip().lower()
+                    and row_level == str(self.level).strip().lower()
+                    and not is_deleted
+            ):
+                filtered_rows.append(row)
+
+        for row in filtered_rows:
+            bucket = normalize_program_name(row.get("ProgramName") or "normal")
+
+            exercise_name = row.get("Name") or row.get("name") or ""
+
+            image_path = get_local_exercise_image_path(
+                exercise_name,
+                row.get("Image")
+            )
 
             self.program[bucket].append({
-                "name": row["Name"],
-                "sets": row["Sets"],
-                "reps": row["Reps"],
-                "rest": row["RestSeconds"],
-                "description": row["Meaning"] or "",
-                "steps": row["Steps"] or "",
-                "benefits": row["Benefits"] or "",
-                "image": blob_to_image_path(row["Image"]),
+                "name": exercise_name,
+                "sets": row.get("Sets") or row.get("sets") or 3,
+                "reps": row.get("Reps") or row.get("reps") or 12,
+                "rest": row.get("RestSeconds") or row.get("rest") or 60,
+                "description": row.get("Meaning") or row.get("description") or "",
+                "steps": row.get("Steps") or row.get("steps") or "",
+                "benefits": row.get("Benefits") or row.get("benefits") or "",
+                "image": image_path,
             })
 
         self.ids.goal_title.text = self.goal.replace("_", " ").title()
@@ -8889,7 +9893,7 @@ class AdminWorkoutProgramScreen(MDScreen):
 
         # ---------- IMAGE (ARTICLE-STYLE) ----------
         self.edit_exercise_image = FitImage(
-            source=ex.get("image", "exerpic_default.png"),
+            source=ex.get("image") or get_local_exercise_image_path(ex.get("name")),
             size_hint=(1, None),
             height=dp(160),
             radius=[16, 16, 16, 16],

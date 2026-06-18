@@ -8,6 +8,27 @@ from api_server.db_utils import fetch_all
 
 router = APIRouter()
 
+@router.get("/test")
+def test_food_route():
+    return {
+        "success": True,
+        "message": "Food route is updated and working"
+    }
+
+@router.get("/calories")
+def get_food_calories(
+    food_name: str = Query(...),
+    grams: float = Query(100)
+):
+    calories = auth_tbl.get_food_calories(food_name, grams)
+
+    return {
+        "success": True,
+        "food_name": food_name,
+        "grams": grams,
+        "calories": calories
+    }
+
 
 @router.post("/")
 def create_food(payload: FoodCreate):

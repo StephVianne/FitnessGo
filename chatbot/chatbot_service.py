@@ -24,25 +24,28 @@ from chatbot.motivation_handler import get_random_quote
 from chatbot.articles_handler import (
     search_articles,
     get_random_article,
+    get_next_article,
     format_article,
     get_full_article,
     last_article_cache
 )
+from chatbot.faq_handler import answer_faq_question
 import time
-from my_connector import auth_tbl
 
 # Set up logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Import from your existing code (optional for testing)
+# Database connector
+# IMPORTANT: Use the existing global auth_tbl from my_connector.
+# Do not create another AuthTbl() instance here because it opens another DB connection.
 try:
-    from my_connector import AuthTbl
-    auth_tbl = AuthTbl()
+    from my_connector import auth_tbl
     USE_DATABASE = True
-except ImportError:
+except Exception as e:
+    auth_tbl = None
     USE_DATABASE = False
-    logger.warning("⚠️ Database connector not available - using fallback mode")
+    logger.warning(f"⚠️ Database connector not available - using fallback mode: {e}")
 
 
 # ✅ Runtime session holder for DB-less operation
@@ -229,6 +232,68 @@ def is_empty_or_nonsense(text: str, expect_numeric: bool = False) -> bool:
     return False
 
 
+
+def is_yes_response(message: str) -> bool:
+    """
+    Detect simple yes/confirm replies.
+    Used for context-based follow-ups like:
+    Article preview -> user says "yes" -> show full article.
+    """
+    text = message.lower().strip()
+
+    yes_words = [
+        "yes",
+        "yeah",
+        "yep",
+        "sure",
+        "okay",
+        "ok",
+        "please",
+        "yes please",
+        "show me",
+        "show it",
+        "continue",
+        "go on",
+        "read more",
+        "more"
+    ]
+
+    return text in yes_words
+
+
+def is_another_article_request(message: str) -> bool:
+    """
+    Detect requests for a different/new article.
+    Examples:
+    - can you suggest another article?
+    - give me a new article
+    - next article
+    - another one
+    """
+    text = message.lower().strip()
+
+    phrases = [
+        "another article",
+        "another articles",
+        "another one",
+        "new article",
+        "new articles",
+        "different article",
+        "different articles",
+        "next article",
+        "next one",
+        "suggest another",
+        "recommend another",
+        "give me another",
+        "show me another",
+        "provide another",
+        "more article",
+        "more articles",
+    ]
+
+    return any(phrase in text for phrase in phrases)
+
+
 def validate_numeric_input(text: str, min_val: float = None, max_val: float = None) -> Optional[float]:
     """
     ✅ Validate and extract numeric input
@@ -334,19 +399,57 @@ def process_message(message: str, user_id: int) -> str:
             return handle_cancel_request(user_id, session)
 
         # ============================================================
+        # ARTICLE FOLLOW-UP CONTEXT
+        # Examples:
+        # Bot: "Want to read more? Just ask!"
+        # User: "yes" -> show full article
+        # User: "can you suggest another article?" -> show a new article
+        # ============================================================
+        if not session.current_flow and is_yes_response(message) and user_id in last_article_cache:
+            session.reset()
+            return get_full_article(user_id)
+
+        if not session.current_flow and is_another_article_request(message):
+            session.reset()
+            return handle_articles_request(message, user_id)
+
+        message_lower = message.lower().strip()
+
+        # ============================================================
+        # PROFILE-BASED WORKOUT OVERRIDE
+        # Example:
+        # Bot is asking manual workout goal.
+        # User says: "can you recommend a personalized workout for me?"
+        # This should use saved FitnessGo profile instead of continuing manual flow.
+        # ============================================================
+        if (
+                session.current_flow == "WORKOUT"
+                and _is_profile_based_workout_request(message_lower)
+        ):
+            session.reset()
+            runtime_session = get_runtime_session(user_id)
+            runtime_session["partial_workout_data"] = {}
+            return empathy_prefix + start_workout_flow(message, user_id, session)
+
+        # ============================================================
         # 3️⃣ PROTECT ACTIVE FLOWS - CONTINUE IF IN FLOW
         # ============================================================
         # ✅ CRITICAL FIX: If user is in a flow, continue that flow
         # Don't let new intent detection interrupt active flows
         if session.current_flow:
             explicit_override_intents = [
-                "HELP", "MOTIVATION", "ARTICLES", "READ_MORE_ARTICLE"]
+                "HELP", "MOTIVATION", "ARTICLES", "READ_MORE_ARTICLE",
+                "FAQ", "GET_SAVED_BMI", "GET_DAILY_NET_CALORIE",
+                "GET_WEEKLY_NET_CALORIE"
+            ]
 
             if intent in explicit_override_intents:
                 session.reset()  # user explicitly wants a different action
             else:
                 # Route the flow to the correct continuation
-                if session.current_flow == "WORKOUT":
+                if session.current_flow == "PROFILE_WORKOUT_LEVEL":
+                    return continue_profile_workout_level_flow(message, user_id, session)
+                elif session.current_flow == "WORKOUT":
                     return continue_workout_flow(message, user_id, session)
                 elif session.current_flow == "CALORIES":
                     return continue_calories_flow(message, user_id, session)
@@ -361,7 +464,9 @@ def process_message(message: str, user_id: int) -> str:
         if not session.current_flow:
             # Only auto-detect if no active flow
             if intent not in ["BMI", "CALORIES", "WORKOUT", "CANCEL", "MOTIVATION",
-                              "HELP", "ARTICLES", "READ_MORE_ARTICLE"]:
+                              "HELP", "ARTICLES", "READ_MORE_ARTICLE", "FAQ",
+                              "GET_SAVED_BMI", "GET_DAILY_NET_CALORIE",
+                              "GET_WEEKLY_NET_CALORIE"]:
 
                 # Check for BMI data
                 message_lower = message.lower().strip()
@@ -409,6 +514,25 @@ def process_message(message: str, user_id: int) -> str:
         if intent == "EMOTION_SUPPORT":
             return start_emotion_support_flow(user_id, session, emotion)
 
+        if intent == "FAQ":
+            session.reset()
+            faq_response = answer_faq_question(message)
+            if faq_response:
+                return faq_response
+            return handle_unknown_message(message)
+
+        if intent == "GET_SAVED_BMI":
+            session.reset()
+            return handle_saved_bmi_request(user_id)
+
+        if intent == "GET_DAILY_NET_CALORIE":
+            session.reset()
+            return handle_daily_net_calorie_request(user_id)
+
+        if intent == "GET_WEEKLY_NET_CALORIE":
+            session.reset()
+            return handle_weekly_net_calorie_request(user_id)
+
         # ============================================================
         # 6️⃣ START NEW FLOWS
         # ============================================================
@@ -424,6 +548,10 @@ def process_message(message: str, user_id: int) -> str:
         # ============================================================
         # 7️⃣ FALLBACK - UNKNOWN INTENT
         # ============================================================
+        faq_response = answer_faq_question(message)
+        if faq_response:
+            return faq_response
+
         return handle_unknown_message(message)
 
     except Exception as e:
@@ -445,6 +573,9 @@ def continue_flow(message: str, user_id: int, session) -> str:
 
         elif session.current_flow == "CALORIES":
             return continue_calories_flow(message, user_id, session)
+
+        elif session.current_flow == "PROFILE_WORKOUT_LEVEL":
+            return continue_profile_workout_level_flow(message, user_id, session)
 
         elif session.current_flow == "WORKOUT":
             return continue_workout_flow(message, user_id, session)
@@ -639,6 +770,221 @@ def format_bmi_result(bmi: float, status: str, height: float, weight: float) -> 
         response += "[b]Advice:[/b] Consult a healthcare professional for a personalized weight loss plan. Focus on gradual, sustainable changes."
 
     return response
+
+
+
+# ==================== ACCOUNT-BASED USER PROFILE HELPERS ====================
+
+def _safe_float(value):
+    try:
+        if value is None or value == "":
+            return None
+        return float(value)
+    except Exception:
+        return None
+
+
+def _safe_int(value):
+    try:
+        if value is None or value == "":
+            return None
+        return int(float(value))
+    except Exception:
+        return None
+
+
+def _title_value(value, fallback="N/A"):
+    if value is None or value == "":
+        return fallback
+    return str(value).replace("_", " ").title()
+
+
+def _get_user_fitness_profile(user_id: int) -> dict | None:
+    """Read user profile using the newest connector method, with fallback support."""
+    if not USE_DATABASE or auth_tbl is None:
+        return None
+
+    try:
+        if hasattr(auth_tbl, "get_user_fitness_profile"):
+            return auth_tbl.get_user_fitness_profile(user_id)
+
+        if hasattr(auth_tbl, "get_user_calorie_profile"):
+            return auth_tbl.get_user_calorie_profile(user_id)
+
+        if hasattr(auth_tbl, "get_user_complete_info"):
+            return auth_tbl.get_user_complete_info(user_id)
+
+    except Exception as e:
+        logger.error(f"⚠️ Failed to read user profile: {e}")
+
+    return None
+
+
+def handle_saved_bmi_request(user_id: int) -> str:
+    """
+    Retrieve BMI from the logged-in user's account.
+    The chatbot will NOT ask for height/weight if saved profile data exists.
+    """
+    if not USE_DATABASE or auth_tbl is None:
+        return (
+            "[b]I can't access your account profile right now.[/b]\n\n"
+            "You can still calculate BMI manually by typing something like:\n"
+            "• 'Calculate BMI 170 cm 65 kg'"
+        )
+
+    try:
+        if hasattr(auth_tbl, "get_user_bmi_from_profile"):
+            user_data = auth_tbl.get_user_bmi_from_profile(user_id)
+        else:
+            profile = _get_user_fitness_profile(user_id)
+            if not profile:
+                user_data = None
+            else:
+                height = _safe_float(profile.get("height") or profile.get("Height"))
+                weight = _safe_float(profile.get("weight") or profile.get("Weight"))
+                if height and weight:
+                    bmi, status = calculate_bmi(weight, height)
+                    user_data = {
+                        "height": height,
+                        "weight": weight,
+                        "bmi": bmi,
+                        "bmi_status": status,
+                        "fullname": profile.get("fullname") or profile.get("Fullname")
+                    }
+                else:
+                    user_data = None
+
+        if not user_data:
+            return (
+                "[b]I couldn't find complete BMI data in your account.[/b]\n\n"
+                "Please make sure your profile has saved height and weight.\n\n"
+                "You can also calculate manually by typing:\n"
+                "• 'Calculate BMI 170 cm 65 kg'"
+            )
+
+        height = _safe_float(user_data.get("height"))
+        weight = _safe_float(user_data.get("weight"))
+        bmi = _safe_float(user_data.get("bmi"))
+        status = user_data.get("bmi_status") or "N/A"
+        fullname = user_data.get("fullname")
+
+        response = "[b]Your Current BMI[/b]\n\n"
+        if fullname:
+            response += f"I used the saved profile data for [b]{fullname}[/b].\n\n"
+        else:
+            response += "I used the saved height and weight from your account.\n\n"
+
+        response += f"• [b]Height:[/b] {height:g} cm\n"
+        response += f"• [b]Weight:[/b] {weight:g} kg\n"
+        response += f"• [b]BMI:[/b] {bmi:g}\n"
+        response += f"• [b]Status:[/b] {status}\n\n"
+
+        status_lower = str(status).lower()
+        if "under" in status_lower:
+            response += "[b]Advice:[/b] Focus on nutrient-dense meals and strength training to build healthy weight."
+        elif "normal" in status_lower:
+            response += "[b]Great job![/b] Keep maintaining balanced nutrition and regular movement."
+        elif "over" in status_lower:
+            response += "[b]Advice:[/b] A balanced diet, regular activity, and a slight calorie deficit may help."
+        elif "obese" in status_lower:
+            response += "[b]Advice:[/b] Consider gradual lifestyle changes and consult a healthcare professional for personalized guidance."
+        else:
+            response += "[b]Note:[/b] BMI is a general screening tool and does not replace professional health advice."
+
+        return response
+
+    except Exception as e:
+        logger.error(f"❌ Error in handle_saved_bmi_request: {e}")
+        return "❌ Something went wrong while reading your BMI from your account."
+
+
+def handle_daily_net_calorie_request(user_id: int) -> str:
+    """Retrieve the logged-in user's DailyNetGoal from the account."""
+    if not USE_DATABASE or auth_tbl is None:
+        return "[b]I can't access your account profile right now.[/b]"
+
+    try:
+        if hasattr(auth_tbl, "get_user_daily_net_calorie"):
+            profile = auth_tbl.get_user_daily_net_calorie(user_id)
+        else:
+            profile = _get_user_fitness_profile(user_id)
+
+        if not profile:
+            return "[b]I couldn't find your calorie profile in your account.[/b]"
+
+        daily_goal = _safe_int(profile.get("daily_goal") or profile.get("DailyNetGoal"))
+        if not daily_goal:
+            return (
+                "[b]You don't have a saved Daily Net Calorie goal yet.[/b]\n\n"
+                "Please complete your profile details first: age, gender, height, weight, activity level, and goal."
+            )
+
+        response = "[b]Your Daily Net Calorie Goal[/b]\n\n"
+        response += "I used the saved information from your account.\n\n"
+        response += f"• [b]Daily Net Goal:[/b] {daily_goal:,} kcal/day\n"
+
+        if profile.get("goal"):
+            response += f"• [b]Goal:[/b] {_title_value(profile.get('goal'))}\n"
+        if profile.get("activity_level"):
+            response += f"• [b]Activity Level:[/b] {_title_value(profile.get('activity_level'))}\n"
+        if profile.get("height") and profile.get("weight"):
+            response += f"• [b]Profile Used:[/b] {_safe_float(profile.get('height')):g} cm, {_safe_float(profile.get('weight')):g} kg\n"
+
+        response += "\n[b]Suggested distribution:[/b]\n"
+        response += f"• Breakfast: ~{int(daily_goal * 0.30):,} kcal\n"
+        response += f"• Lunch: ~{int(daily_goal * 0.35):,} kcal\n"
+        response += f"• Dinner: ~{int(daily_goal * 0.25):,} kcal\n"
+        response += f"• Snacks: ~{int(daily_goal * 0.10):,} kcal"
+
+        return response
+
+    except Exception as e:
+        logger.error(f"❌ Error in handle_daily_net_calorie_request: {e}")
+        return "❌ Something went wrong while reading your daily calorie goal."
+
+
+def handle_weekly_net_calorie_request(user_id: int) -> str:
+    """Calculate weekly net calorie target from the user's saved DailyNetGoal."""
+    if not USE_DATABASE or auth_tbl is None:
+        return "[b]I can't access your account profile right now.[/b]"
+
+    try:
+        if hasattr(auth_tbl, "get_user_weekly_net_calorie"):
+            profile = auth_tbl.get_user_weekly_net_calorie(user_id)
+        elif hasattr(auth_tbl, "get_user_daily_net_calorie"):
+            profile = auth_tbl.get_user_daily_net_calorie(user_id)
+            if profile and profile.get("daily_goal"):
+                profile["weekly_goal"] = int(float(profile["daily_goal"]) * 7)
+        else:
+            profile = _get_user_fitness_profile(user_id)
+            if profile and (profile.get("daily_goal") or profile.get("DailyNetGoal")):
+                daily_goal = profile.get("daily_goal") or profile.get("DailyNetGoal")
+                profile["daily_goal"] = int(float(daily_goal))
+                profile["weekly_goal"] = int(float(daily_goal) * 7)
+
+        if not profile:
+            return "[b]I couldn't find your calorie profile in your account.[/b]"
+
+        daily_goal = _safe_int(profile.get("daily_goal") or profile.get("DailyNetGoal"))
+        weekly_goal = _safe_int(profile.get("weekly_goal"))
+
+        if not daily_goal or not weekly_goal:
+            return (
+                "[b]I couldn't calculate your weekly net calorie goal yet.[/b]\n\n"
+                "Your account needs a saved Daily Net Goal first. Please complete or update your profile."
+            )
+
+        response = "[b]Your Weekly Net Calorie Goal[/b]\n\n"
+        response += "I calculated this using your saved Daily Net Goal from your account.\n\n"
+        response += f"• [b]Daily Net Goal:[/b] {daily_goal:,} kcal/day\n"
+        response += f"• [b]Weekly Net Goal:[/b] {weekly_goal:,} kcal/week\n\n"
+        response += f"Formula used: {daily_goal:,} kcal × 7 days = [b]{weekly_goal:,} kcal/week[/b]"
+
+        return response
+
+    except Exception as e:
+        logger.error(f"❌ Error in handle_weekly_net_calorie_request: {e}")
+        return "❌ Something went wrong while calculating your weekly calorie goal."
 
 
 # ==================== CALORIES FLOW ====================
@@ -1127,6 +1473,413 @@ def format_calorie_result_from_db(db_daily_net_goal: int, user_data: dict) -> st
 
 # ==================== WORKOUT FLOW ====================
 
+
+# ---------------- PROFILE-BASED WORKOUT HELPERS ----------------
+
+WORKOUT_PROFILE_REQUEST_PHRASES = [
+    "personalized workout",
+    "personalized workouts",
+    "personalized exercise",
+    "personalized exercises",
+    "personalized workout routine",
+    "based on my goal",
+    "based on my goals",
+    "based on my fitness goal",
+    "based on my fitness goals",
+    "based on my profile",
+    "use my profile",
+    "from my profile",
+    "my goal",
+    "my goals",
+    "my fitness goal",
+    "my fitness goals",
+    "recommend workout for me",
+    "recommend workouts for me",
+    "recommend exercise for me",
+    "recommend exercises for me",
+    "suggest workout for me",
+    "suggest workouts for me",
+    "suggest exercise for me",
+    "suggest exercises for me",
+    "workout for me",
+    "workouts for me",
+    "exercise for me",
+    "exercises for me",
+]
+
+
+def goal_label(goal: str) -> str:
+    """Human-readable label for normalized fitness goals."""
+    labels = {
+        "lose_weight": "Lose weight",
+        "gain_weight": "Gain weight",
+        "gain_muscles": "Gain muscle",
+        "keep_fit": "Keep fit",
+    }
+    normalized = normalize_goal(goal or "")
+    return labels.get(normalized, str(goal or "N/A").replace("_", " ").title())
+
+
+def _profile_value(profile: dict, *keys, default=None):
+    """Safely read profile values even if database column casing is different."""
+    if not profile:
+        return default
+
+    for key in keys:
+        if key in profile and profile.get(key) not in [None, ""]:
+            return profile.get(key)
+
+    lowered = {str(k).lower(): v for k, v in profile.items()}
+    for key in keys:
+        value = lowered.get(str(key).lower())
+        if value not in [None, ""]:
+            return value
+
+    return default
+
+
+def _is_profile_based_workout_request(message: str) -> bool:
+    """
+    Detect workout requests that should use the logged-in user's saved profile.
+
+    This makes messages like:
+    - can you suggest exercises for me?
+    - can you recommend a personalized workout for me?
+    - give me exercises based on my goal
+    use the database profile instead of asking for the goal again.
+    """
+    text = message.lower().strip()
+
+    if any(phrase in text for phrase in WORKOUT_PROFILE_REQUEST_PHRASES):
+        return True
+
+    workout_words = [
+        "workout", "workouts", "exercise", "exercises",
+        "routine", "training", "fitness routine"
+    ]
+
+    personal_words = [
+        "for me", "my", "personalized", "recommend", "suggest",
+        "give me", "provide me"
+    ]
+
+    return (
+        any(word in text for word in workout_words)
+        and any(word in text for word in personal_words)
+    )
+
+
+def _normalize_health_mode(profile: dict) -> str:
+    """
+    user_exercises.Mode uses:
+    - normal
+    - condition
+    """
+    has_condition_raw = _profile_value(
+        profile,
+        "has_health_condition", "HasHealthConditions",
+        "has_condition", "HasCondition",
+        default=""
+    )
+
+    has_condition_text = str(has_condition_raw or "").lower().strip()
+
+    if has_condition_text in ["yes", "true", "1", "y"]:
+        return "condition"
+
+    raw_condition = _profile_value(
+        profile,
+        "health_condition", "HealthCondition",
+        "specific_condition", "SpecificCondition",
+        "WhatHealthConditions", "what_health_conditions",
+        "condition", "Condition",
+        default=""
+    )
+
+    condition_text = str(raw_condition or "").lower().strip()
+
+    no_condition_values = {
+        "", "none", "no", "normal", "healthy", "n/a", "na",
+        "no condition", "no health condition", "no health issues",
+        "do not have", "don't have", "false", "0", "null"
+    }
+
+    if condition_text in no_condition_values:
+        return "normal"
+
+    return "condition"
+
+
+def _get_complete_user_profile_for_ai(user_id: int) -> dict | None:
+    """Fetch saved FitnessGo profile details for personalized workout requests."""
+    profile = _get_user_fitness_profile(user_id)
+
+    if not profile:
+        return None
+
+    height = _safe_float(_profile_value(profile, "height", "Height"))
+    weight = _safe_float(_profile_value(profile, "weight", "Weight"))
+
+    bmi = None
+    bmi_status = None
+
+    saved_bmi = _safe_float(_profile_value(profile, "bmi", "BMI"))
+    saved_bmi_status = _profile_value(profile, "bmi_status", "BMIStatus")
+
+    if saved_bmi:
+        bmi = saved_bmi
+        bmi_status = saved_bmi_status
+    elif height and weight:
+        try:
+            bmi, bmi_status = calculate_bmi(weight, height)
+        except Exception:
+            bmi = None
+            bmi_status = None
+
+    goal = normalize_goal(_profile_value(
+        profile,
+        "goal", "Goal", "fitness_goal", "FitnessGoal",
+        "goal_name", "GoalName",
+        default=""
+    ))
+
+    health_condition = _profile_value(
+        profile,
+        "health_condition", "HealthCondition",
+        "specific_condition", "SpecificCondition",
+        "WhatHealthConditions", "what_health_conditions",
+        "condition", "Condition",
+        default="None"
+    )
+
+    return {
+        "user_id": user_id,
+        "fullname": _profile_value(
+            profile,
+            "fullname", "Fullname", "full_name", "FullName",
+            "name", "Name", "username", "Username",
+            default="FitnessGo user"
+        ),
+        "age": _safe_int(_profile_value(profile, "age", "Age")),
+        "gender": _profile_value(profile, "gender", "Gender", "sex", "Sex"),
+        "height": height,
+        "weight": weight,
+        "activity_level": _profile_value(profile, "activity_level", "ActivityLevel"),
+        "goal": goal or None,
+        "fitness_level": None,
+        "health_condition": health_condition or "None",
+        "mode": _normalize_health_mode(profile),
+        "daily_goal": _safe_int(_profile_value(profile, "daily_goal", "DailyNetGoal", "daily_net_goal")),
+        "bmi": bmi,
+        "bmi_status": bmi_status,
+    }
+
+
+def _extract_workout_level_choice(message: str) -> str | None:
+    """Read Beginner, Intermediate, or Advanced from the user's answer."""
+    text = message.lower().strip()
+
+    if any(word in text for word in ["beginner", "beginer", "basic", "newbie", "starter"]):
+        return "beginner"
+
+    if any(word in text for word in ["intermediate", "intermidiate", "medium", "moderate"]):
+        return "intermediate"
+
+    if any(word in text for word in ["advanced", "advance", "expert", "pro"]):
+        return "advanced"
+
+    return None
+
+
+def _ask_workout_level_from_profile(profile: dict) -> str:
+    """Ask the user what workout level they want before fetching exercises."""
+    response = "[b]Personalized Workout Setup[/b]\n\n"
+    response += "I found your saved FitnessGo profile. I’ll use your saved fitness goal and health condition.\n\n"
+
+    response += "[b]Profile used:[/b]\n"
+    if profile.get("fullname"):
+        response += f"• Name: {profile['fullname']}\n"
+    if profile.get("age"):
+        response += f"• Age: {profile['age']}\n"
+    if profile.get("gender"):
+        response += f"• Sex: {str(profile['gender']).title()}\n"
+    if profile.get("height"):
+        response += f"• Height: {profile['height']:g} cm\n"
+    if profile.get("weight"):
+        response += f"• Weight: {profile['weight']:g} kg\n"
+    if profile.get("bmi"):
+        response += f"• BMI: {profile['bmi']} ({profile.get('bmi_status') or 'N/A'})\n"
+
+    response += f"• Goal: {goal_label(profile['goal'])}\n"
+    response += f"• Health Mode: {profile.get('mode', 'normal').title()}\n"
+
+    if profile.get("health_condition"):
+        response += f"• Health Condition: {profile['health_condition']}\n"
+
+    response += "\n[b]Please choose your workout level:[/b]\n\n"
+    response += "• Beginner\n"
+    response += "• Intermediate\n"
+    response += "• Advanced"
+
+    return response
+
+
+def _get_profile_based_exercises(user_id: int, profile: dict, limit: int = 10) -> list:
+    """
+    Fetch personalized exercises using:
+    1. database user_exercises by profile if available
+    2. database user_exercises by goal if available
+    3. local Workouts.json fallback
+    """
+    if not profile or not profile.get("goal"):
+        return []
+
+    goal = profile.get("goal")
+    level = profile.get("fitness_level") or "beginner"
+    mode = profile.get("mode") or "normal"
+
+    if USE_DATABASE and auth_tbl is not None:
+        try:
+            if hasattr(auth_tbl, "get_user_exercises_by_profile"):
+                exercises = auth_tbl.get_user_exercises_by_profile(
+                    user_id=user_id,
+                    goal=goal,
+                    fitness_level=level,
+                    mode=mode,
+                    limit=limit
+                )
+                if exercises:
+                    return exercises
+
+            if hasattr(auth_tbl, "get_user_exercises_by_goal"):
+                exercises = auth_tbl.get_user_exercises_by_goal(user_id, goal, limit)
+                if exercises:
+                    return exercises
+
+        except Exception as e:
+            logger.error(f"⚠️ Failed to fetch profile-based exercises from database: {e}")
+
+    try:
+        condition = "health_condition" if mode == "condition" else "normal"
+        fallback_exercises = get_workout_plan(goal, level, condition)
+
+        if not fallback_exercises and condition == "health_condition":
+            fallback_exercises = get_workout_plan(goal, level, "normal")
+
+        return fallback_exercises[:limit] if fallback_exercises else []
+
+    except Exception as e:
+        logger.error(f"⚠️ Local workout fallback failed: {e}")
+
+    return []
+
+
+def _format_reps_sets_rest(exercise: dict) -> str:
+    """Format reps/sets/rest in a Wellness Hub-like style."""
+    sets = exercise.get("Sets") or exercise.get("sets") or 2
+    reps = exercise.get("Reps") or exercise.get("reps") or "10"
+    rest = (
+        exercise.get("RestSeconds")
+        or exercise.get("rest_seconds")
+        or exercise.get("Rest")
+        or exercise.get("rest")
+        or 60
+    )
+
+    reps_text = str(reps).strip()
+    sets_text = str(sets).strip()
+    rest_text = str(rest).strip()
+
+    if reps_text.lower().endswith("s") or "sec" in reps_text.lower() or "second" in reps_text.lower():
+        main_part = f"{reps_text} × {sets_text} Sets"
+    else:
+        main_part = f"{reps_text} Reps × {sets_text} Sets"
+
+    if not rest_text.lower().endswith("s") and "sec" not in rest_text.lower():
+        rest_text = f"{rest_text}s"
+
+    return f"{main_part}    Rest: {rest_text}"
+
+
+def format_profile_based_workout_response(profile: dict, exercises: list) -> str:
+    """Format personalized workout response in a cleaner Wellness Hub-like style."""
+    level = (profile.get("fitness_level") or "beginner").title()
+    goal = goal_label(profile.get("goal", ""))
+    mode = (profile.get("mode") or "normal").title()
+    health_condition = profile.get("health_condition") or "None"
+
+    if not exercises:
+        return (
+            "[b]I found your saved FitnessGo profile, but I could not load workouts yet.[/b]\n\n"
+            f"• Goal: [b]{goal}[/b]\n"
+            f"• Selected Level: [b]{level}[/b]\n"
+            f"• Health Mode: [b]{mode}[/b]\n\n"
+            "Please check if your Wellness Hub/user_exercises table has exercises for this goal. "
+            "You can also try another level such as Beginner or Intermediate."
+        )
+
+    response = f"[b]{level} | {len(exercises)} Workouts[/b]\n\n"
+    response += f"I used your saved FitnessGo goal: [b]{goal}[/b]\n"
+
+    if profile.get("mode") == "condition":
+        response += f"Health condition noted: [b]{health_condition}[/b]\n"
+        response += "[b]Reminder:[/b] Please consult a healthcare professional before starting or changing your workout routine.\n"
+
+    response += "\n"
+
+    for index, exercise in enumerate(exercises, 1):
+        name = exercise.get("Name") or exercise.get("name") or "Exercise"
+        response += f"[b]{index}. {name}[/b]\n"
+        response += _format_reps_sets_rest(exercise) + "\n\n"
+
+    response += "[b]Tip:[/b] Start slowly, focus on proper form, and stop if you feel pain."
+    return response.strip()
+
+
+def continue_profile_workout_level_flow(message: str, user_id: int, session) -> str:
+    """Continue profile-based workout flow after asking for Beginner/Intermediate/Advanced."""
+    try:
+        runtime_session = get_runtime_session(user_id)
+        partial_data = runtime_session.get("partial_workout_data", {})
+
+        profile = (
+            partial_data.get("profile")
+            or getattr(session, "collected_data", {}).get("profile")
+        )
+
+        if not profile:
+            session.reset()
+            runtime_session["partial_workout_data"] = {}
+            return (
+                "[b]Something went wrong while reading your profile.[/b]\n\n"
+                "Please try again by asking: personalized workout based on my goal."
+            )
+
+        chosen_level = _extract_workout_level_choice(message)
+
+        if not chosen_level:
+            return (
+                "[b]Please choose your workout level:[/b]\n\n"
+                "• Beginner\n"
+                "• Intermediate\n"
+                "• Advanced"
+            )
+
+        profile["fitness_level"] = chosen_level
+
+        exercises = _get_profile_based_exercises(user_id, profile, limit=10)
+
+        session.reset()
+        runtime_session["partial_workout_data"] = {}
+        runtime_session["last_profile_workout_profile"] = profile.copy()
+
+        return format_profile_based_workout_response(profile, exercises)
+
+    except Exception as e:
+        logger.error(f"⚠️ Error in continue_profile_workout_level_flow: {e}")
+        return "Something went wrong. Please type 'cancel' to start over."
+
+
 def start_workout_flow(message: str, user_id: int, session) -> str:
     """
     ✅ FIXED: Start workout flow properly - ask for goal if not provided
@@ -1143,6 +1896,62 @@ def start_workout_flow(message: str, user_id: int, session) -> str:
         collected = session.collected_data
 
         message_lower = message.lower().strip()
+
+        # ============================================================
+        # PROFILE-BASED WORKOUT FLOW
+        # Examples:
+        # - "can you suggest exercises for me?"
+        # - "can you recommend a personalized workout for me?"
+        # This uses the saved FitnessGo goal and health condition.
+        # ============================================================
+        if _is_profile_based_workout_request(message_lower):
+            profile = _get_complete_user_profile_for_ai(user_id)
+
+            if not profile:
+                session.reset()
+                runtime_session["partial_workout_data"] = {}
+                return (
+                    "[b]I couldn't find your saved FitnessGo profile yet.[/b]\n\n"
+                    "Please complete your profile first so I can personalize your workouts."
+                )
+
+            if not profile.get("goal"):
+                session.reset()
+                runtime_session["partial_workout_data"] = {}
+                return (
+                    "[b]I couldn't find your saved fitness goal yet.[/b]\n\n"
+                    "Please set your goal first in:\n"
+                    "Profile > My Goals > Edit Fitness Goals"
+                )
+
+            chosen_level = _extract_workout_level_choice(message_lower)
+
+            if not chosen_level:
+                profile["fitness_level"] = None
+                runtime_session["partial_workout_data"] = {
+                    "profile_based": True,
+                    "profile": profile
+                }
+
+                session.update(
+                    flow="PROFILE_WORKOUT_LEVEL",
+                    step=1,
+                    data={
+                        "profile_based": True,
+                        "profile": profile
+                    }
+                )
+
+                return _ask_workout_level_from_profile(profile)
+
+            profile["fitness_level"] = chosen_level
+            exercises = _get_profile_based_exercises(user_id, profile, limit=10)
+
+            session.reset()
+            runtime_session["partial_workout_data"] = {}
+            runtime_session["last_profile_workout_profile"] = profile.copy()
+
+            return format_profile_based_workout_response(profile, exercises)
 
         # ---------------- EXTRACT DATA ----------------
         goal = extract_goal_from_text(message_lower)
@@ -1266,6 +2075,13 @@ def continue_workout_flow(message: str, user_id: int, session) -> str:
         collected = session.collected_data
 
         message_lower = message.lower().strip()
+
+        # If the user asks for a profile-based/personalized workout while
+        # currently inside manual workout flow, switch to profile-based flow.
+        if _is_profile_based_workout_request(message_lower):
+            session.reset()
+            runtime_session["partial_workout_data"] = {}
+            return start_workout_flow(message, user_id, session)
 
         # Merge partial data into session
         for key in ["goal", "level", "condition"]:
@@ -1420,17 +2236,36 @@ def handle_goal_question(message: str, user_id: int) -> str:
 
 
 def handle_articles_request(message: str, user_id: int) -> str:
-    """Handle article requests"""
+    """
+    Handle article requests.
+
+    If the user asks for another/new/different article, avoid repeating the
+    last article shown to that user.
+    """
+    if is_another_article_request(message):
+        article = get_next_article(user_id, message)
+        if article:
+            return format_article(article, user_id, full=False)
+        return "No other articles are available at the moment."
+
     articles = search_articles(message)
 
     if articles:
-        article = articles[0]
-        last_article_cache[user_id] = article
+        last_article = last_article_cache.get(user_id, {})
+        last_title = str(last_article.get("title", "")).strip().lower()
+
+        # Prefer a searched article that is not the same as the last one.
+        article = next(
+            (
+                item for item in articles
+                if str(item.get("title", "")).strip().lower() != last_title
+            ),
+            articles[0]
+        )
         return format_article(article, user_id, full=False)
 
-    article = get_random_article()
+    article = get_next_article(user_id, message)
     if article:
-        last_article_cache[user_id] = article
         return format_article(article, user_id, full=False)
 
     return "No articles available at the moment. Check back later!"

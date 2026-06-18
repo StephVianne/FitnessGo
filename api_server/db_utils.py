@@ -28,42 +28,66 @@ def clean_row(row):
     }
 
 
+def reset_connection_if_needed():
+    try:
+        if auth_tbl.db is None or not auth_tbl.db.is_connected():
+            auth_tbl.db.reconnect(attempts=3, delay=1)
+    except Exception:
+        pass
+
+
 def fetch_one(sql: str, params: tuple = ()):
-    cursor = auth_tbl.db.cursor(dictionary=True)
-    cursor.execute(sql, params)
-    row = cursor.fetchone()
-    cursor.close()
-    return clean_row(row)
+    reset_connection_if_needed()
+
+    cursor = None
+    try:
+        cursor = auth_tbl.db.cursor(dictionary=True, buffered=True)
+        cursor.execute(sql, params)
+        row = cursor.fetchone()
+        return clean_row(row)
+
+    finally:
+        if cursor:
+            cursor.close()
 
 
 def fetch_all(sql: str, params: tuple = ()):
-    cursor = auth_tbl.db.cursor(dictionary=True)
-    cursor.execute(sql, params)
-    rows = cursor.fetchall()
-    cursor.close()
-    return [clean_row(row) for row in rows]
+    reset_connection_if_needed()
+
+    cursor = None
+    try:
+        cursor = auth_tbl.db.cursor(dictionary=True, buffered=True)
+        cursor.execute(sql, params)
+        rows = cursor.fetchall()
+        return [clean_row(row) for row in rows]
+
+    finally:
+        if cursor:
+            cursor.close()
 
 
 def execute_query(sql: str, params: tuple = ()):
-    cursor = auth_tbl.db.cursor()
+    reset_connection_if_needed()
+
+    cursor = None
     try:
+        cursor = auth_tbl.db.cursor(buffered=True)
         cursor.execute(sql, params)
         auth_tbl.db.commit()
 
-        result = {
+        return {
             "success": True,
             "lastrowid": cursor.lastrowid,
             "rowcount": cursor.rowcount
         }
 
-        cursor.close()
-        return result
-
     except Exception as e:
         auth_tbl.db.rollback()
-        cursor.close()
-
         return {
             "success": False,
             "error": str(e)
         }
+
+    finally:
+        if cursor:
+            cursor.close()

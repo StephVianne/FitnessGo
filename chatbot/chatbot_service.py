@@ -89,6 +89,97 @@ def normalize_goal(goal_text: str) -> str:
     return mapping.get(goal_text.lower().strip(), goal_text.lower().strip())
 
 
+# ==================== BMI-BASED GOAL VALIDATION ====================
+
+BMI_GOAL_RULES = {
+    "Underweight": {
+        "allowed": ["gain_weight", "gain_muscles"],
+        "recommended": "gain weight or gain muscle",
+        "reason": (
+            "Losing weight or maintaining a low weight is not recommended right now. "
+            "A safer goal is to gradually build healthy weight with nutrient-dense meals "
+            "and safe strength training."
+        ),
+    },
+    "Normal weight": {
+        "allowed": ["keep_fit", "gain_muscles"],
+        "recommended": "maintain weight or gain muscle",
+        "reason": (
+            "Your BMI is already in the normal range. A safer goal is to maintain your weight "
+            "or build muscle instead of doing an unnecessary calorie deficit or surplus."
+        ),
+    },
+    "Overweight": {
+        "allowed": ["lose_weight", "keep_fit"],
+        "recommended": "lose weight or maintain weight while improving body composition",
+        "reason": (
+            "Gaining more weight is not recommended right now. A safer goal is gradual fat loss "
+            "or maintaining while improving nutrition and activity."
+        ),
+    },
+    "Obese": {
+        "allowed": ["lose_weight"],
+        "recommended": "lose weight gradually",
+        "reason": (
+            "Gaining weight or using a calorie surplus is not recommended right now. "
+            "A safer goal is gradual weight loss through a healthy calorie deficit, balanced meals, "
+            "and regular physical activity."
+        ),
+    },
+}
+
+
+def normalize_calorie_goal(goal_text: str) -> str:
+    return normalize_goal(goal_text or "")
+
+
+def goal_display_name(goal: str) -> str:
+    labels = {
+        "lose_weight": "Lose weight",
+        "gain_weight": "Gain weight",
+        "gain_muscles": "Gain muscle",
+        "keep_fit": "Maintain weight",
+    }
+    return labels.get(normalize_calorie_goal(goal), str(goal or "N/A").replace("_", " ").title())
+
+
+def get_bmi_goal_rule(bmi_status: str) -> dict:
+    return BMI_GOAL_RULES.get(str(bmi_status or "").strip(), BMI_GOAL_RULES["Normal weight"])
+
+
+def format_recommended_goals_for_bmi(bmi: float, bmi_status: str) -> str:
+    rule = get_bmi_goal_rule(bmi_status)
+
+    response = (
+        f"[b]Your BMI is {bmi} ({bmi_status}).[/b]\n\n"
+        "Based on your BMI, the safer fitness goal option/s are:\n"
+    )
+
+    for goal in rule["allowed"]:
+        response += f"• {goal_display_name(goal)}\n"
+
+    response += "\nPlease choose one of the recommended goals above."
+    return response
+
+
+def validate_goal_against_bmi(goal: str, bmi: float, bmi_status: str) -> tuple[bool, str]:
+    normalized_goal = normalize_calorie_goal(goal)
+    rule = get_bmi_goal_rule(bmi_status)
+
+    if normalized_goal in rule["allowed"]:
+        return True, ""
+
+    message = (
+        f"[b]Goal not recommended for your BMI[/b]\n\n"
+        f"Your BMI is [b]{bmi}[/b], which is classified as [b]{bmi_status}[/b].\n\n"
+        f"You selected: [b]{goal_display_name(normalized_goal)}[/b]\n\n"
+        f"{rule['reason']}\n\n"
+        f"[b]Recommended goal:[/b] {rule['recommended'].title()}\n\n"
+        "Please choose a goal that matches your current BMI."
+    )
+
+    return False, message
+
 def get_runtime_session(user_id: int) -> dict:
     """
     ✅ FIXED: Get or create runtime session with ALL required keys
@@ -509,7 +600,7 @@ def process_message(message: str, user_id: int) -> str:
 
         if intent == "HELP":
             session.reset()
-            return get_help_message()
+            return get_help_message(user_id)
 
         if intent == "EMOTION_SUPPORT":
             return start_emotion_support_flow(user_id, session, emotion)
@@ -818,6 +909,41 @@ def _get_user_fitness_profile(user_id: int) -> dict | None:
         logger.error(f"⚠️ Failed to read user profile: {e}")
 
     return None
+
+def get_user_first_name(user_id: int) -> str:
+    """
+    Get the user's first name from their saved FitnessGo account profile.
+    Falls back safely if name is missing.
+    """
+    try:
+        profile = _get_user_fitness_profile(user_id)
+
+        if not profile:
+            return ""
+
+        full_name = _profile_value(
+            profile,
+            "fullname", "Fullname",
+            "full_name", "FullName",
+            "name", "Name",
+            "username", "Username",
+            default=""
+        )
+
+        if not full_name:
+            return ""
+
+        first_name = str(full_name).strip().split()[0]
+
+        # Avoid showing email-like text as name
+        if "@" in first_name:
+            first_name = first_name.split("@")[0]
+
+        return first_name.title()
+
+    except Exception as e:
+        logger.error(f"⚠️ Failed to get user's first name: {e}")
+        return ""
 
 
 def handle_saved_bmi_request(user_id: int) -> str:
@@ -1235,14 +1361,29 @@ def continue_calories_flow(message: str, user_id: int, session) -> str:
                 collected["activity_level"] = activity
                 runtime_session["partial_calorie_data"]["activity_level"] = activity
                 session.reset_wrong_input("calories")
+
+                bmi, bmi_status = calculate_bmi(
+                    collected["weight"],
+                    collected["height"]
+                )
+
+                collected["bmi"] = bmi
+                collected["bmi_status"] = bmi_status
+                runtime_session["partial_calorie_data"]["bmi"] = bmi
+                runtime_session["partial_calorie_data"]["bmi_status"] = bmi_status
+
                 session.update(flow="CALORIES", step=5, data=collected.copy())
+
                 return (
                     f"Activity level: [b]{activity.replace('_', ' ').title()}[/b]\n\n"
-                    "Finally, what's your [b]fitness goal[/b]?\n\n"
+                    f"{format_recommended_goals_for_bmi(bmi, bmi_status)}\n\n"
+                    "[b]Available goals:[/b]\n"
                     "- Lose weight (calorie deficit)\n"
-                    "- Gain muscle (calorie surplus)\n"
+                    "- Gain weight (calorie surplus)\n"
+                    "- Gain muscle (muscle-building support)\n"
                     "- Maintain weight (balanced calories)"
                 )
+
             else:
                 return handle_wrong_input(
                     user_id, session, "calories",
@@ -1259,11 +1400,34 @@ def continue_calories_flow(message: str, user_id: int, session) -> str:
             goal = extract_goal_from_text(message)
             logger.info(f"Extracted goal: {goal}")
             if goal:
+                goal = normalize_calorie_goal(goal)
+
+                bmi = collected.get("bmi")
+                bmi_status = collected.get("bmi_status")
+
+                if bmi is None or bmi_status is None:
+                    bmi, bmi_status = calculate_bmi(
+                        collected["weight"],
+                        collected["height"]
+                    )
+                    collected["bmi"] = bmi
+                    collected["bmi_status"] = bmi_status
+
+                is_valid_goal, validation_message = validate_goal_against_bmi(
+                    goal,
+                    bmi,
+                    bmi_status
+                )
+
+                if not is_valid_goal:
+                    session.update(flow="CALORIES", step=5, data=collected.copy())
+                    return validation_message + "\n\n" + format_recommended_goals_for_bmi(bmi, bmi_status)
+
                 collected["goal"] = goal
                 runtime_session["partial_calorie_data"]["goal"] = goal
                 session.reset_wrong_input("calories")
 
-                # All data collected - calculate calories
+                # All data collected - calculate calories only after BMI-goal validation
                 calories = calculate_calories_from_collected_data(collected)
 
                 session.reset()
@@ -1275,6 +1439,7 @@ def continue_calories_flow(message: str, user_id: int, session) -> str:
                     user_id, session, "calories",
                     "I didn't recognize that goal. Please choose:\n\n"
                     "• Lose weight\n"
+                    "• Gain weight\n"
                     "• Gain muscle\n"
                     "• Maintain weight"
                 )
@@ -1352,8 +1517,7 @@ def calculate_calories_from_collected_data(data: dict) -> int:
     height = data["height"]
     weight = data["weight"]
     activity_level = (data.get("activity_level") or "").lower().strip()
-    goal = (data.get("goal") or "").lower().strip()
-    goal = goal.replace("_", " ")
+    goal = normalize_calorie_goal(data.get("goal") or "")
 
     # Calculate BMR using Mifflin-St Jeor Equation
     if gender == "male":
@@ -2283,23 +2447,37 @@ def handle_progress_request(user_id: int) -> str:
     )
 
 
-def get_help_message() -> str:
-    """Return help message"""
+def get_help_message(user_id: int = None) -> str:
+    """Return help message with user's first name if available."""
+    first_name = get_user_first_name(user_id) if user_id else ""
+
+    if first_name:
+        greeting = f"[b]Hi {first_name}! I'm your AI Fitness Buddy![/b]\n\n"
+    else:
+        greeting = "[b]Hi! I'm your AI Fitness Buddy![/b]\n\n"
+
     return (
-        "[b]Hi! I'm your AI Fitness Buddy![/b]\n\n"
-        "I’m here to support your fitness journey by providing guidance, calculations, "
+        greeting
+        + "I’m here to support your fitness journey by providing guidance, calculations, "
         "and recommendations based on general health and fitness principles.\n\n"
+
         "[b]What I can help you with:[/b]\n\n"
+
         "[b]• BMI Calculator[/b]\n"
         "  Calculate your Body Mass Index using your height and weight.\n\n"
+
         "[b]• Calorie Goals[/b]\n"
         "  Estimate your daily calorie needs based on age, height, weight, activity level, and goals.\n\n"
+
         "[b]• Workout Plans[/b]\n"
         "  Get workout recommendations tailored to your fitness level and goals.\n\n"
+
         "[b]• Motivation[/b]\n"
         "  Receive motivational messages to help you stay consistent.\n\n"
+
         "[b]• Articles & Tips[/b]\n"
         "  Read general fitness, wellness, and lifestyle advice.\n\n"
+
         "[b]Important to know:[/b]\n"
         "• To ensure accurate assistance, type carefully and avoid mistakes or typos.\n"
         "• I provide general fitness recommendations, not medical advice.\n"
@@ -2317,12 +2495,10 @@ def get_help_message() -> str:
         "• 'Can you give me fitness articles'\n\n"
 
         "[b]What would you like to do today?[/b]"
-
     )
 
-
 def handle_unknown_message(message: str) -> str:
-    """Handle unknown messages"""
+    """Handle unknown messages."""
     return (
         "I'm not sure I understood that.\n\n"
         "Try asking me about:\n"
